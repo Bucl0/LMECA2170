@@ -65,6 +65,7 @@ endif()
 set(STUDENT_PROJECT_FILES
     src/student_triangulation.c
     src/student_spatial_search.c
+    src/predicates.c
 )
 
 # ADD HERE ALL THE OTHER DIRECTORIES CONTAINING .h FILES (1 per line)
