@@ -116,13 +116,126 @@ static uint32_t * hilbert_order(double const * nodes, uint32_t n) {
     return order;
 }
 
+extern double orient2d(double *, double *, double *);
+extern double incircle(double *, double *, double *, double *);
+extern void   exactinit(void);
+
+#define XY(m,i) ((m)->nodes + 2*(size_t)(i))
+#define PUSH(a,n,cap,v) do { if ((n)==(cap)) { (cap) = (cap) ? 2*(cap) : 64; \
+    (a) = realloc((a), (cap)*sizeof(*(a))); } (a)[(n)++] = (v); } while (0)
+
+static uint64_t walk_steps = 0;   // REPORT (Task 2): triangles crossed by all walks; compare Hilbert vs identity order
+static uint32_t rng_state = 2463534242u;
+static inline uint32_t rng(void) { uint32_t x = rng_state; x ^= x<<13; x ^= x>>17; x ^= x<<5; return rng_state = x; }
+
+// Stochastic visibility walk (remembering: never re-tests the edge we came through)
+static uint32_t walk(mesh_st const * m, uint32_t t, double * p) {
+    uint32_t from = UINT32_MAX;
+    for (;;) {
+        uint32_t const * v = m->elems + 3*t;
+        if (v[2] == HE_GHOST) {                                   // exterior half-plane of edge (v0,v1)
+            if (orient2d(XY(m,v[0]), XY(m,v[1]), p) > 0) return t;
+            from = t; t = tri_neighbor(m, t, 0); walk_steps++; continue;
+        }
+        uint32_t r = rng() % 3, next = UINT32_MAX;                // random starting edge
+        for (uint32_t i = 0; i < 3 && next == UINT32_MAX; i++) {
+            uint32_t k = (r + i) % 3, nb = tri_neighbor(m, t, k);
+            if (nb != from && orient2d(XY(m,v[k]), XY(m,v[(k+1)%3]), p) < 0) next = nb;
+        }
+        if (next == UINT32_MAX) return t;                         // p inside (or on) t
+        from = t; t = next; walk_steps++;
+    }
+}
+
+// Is p strictly inside the circumcircle of t? Ghost triangles use the half-plane rule.
+static int in_circle(mesh_st const * m, uint32_t t, double * p) {
+    uint32_t const * v = m->elems + 3*t;
+    if (v[2] != HE_GHOST) return incircle(XY(m,v[0]), XY(m,v[1]), XY(m,v[2]), p) > 0;
+    double * a = XY(m,v[0]), * b = XY(m,v[1]), o = orient2d(a, b, p);
+    if (o != 0) return o > 0;
+    // p on the hull line: only "inside" the ghost if strictly inside segment ab
+    // (otherwise the fan would contain a zero-area finite triangle (a,b,p))
+    return (p[0]-a[0])*(p[0]-b[0]) + (p[1]-a[1])*(p[1]-b[1]) < 0;
+}
 
 
 
+typedef struct { uint32_t a, b, tri; int32_t twin; } bedge_t;   // cavity boundary edge
 
-void mesh_triangulate(mesh_st * mesh) {
-    mesh->nelems = 0; mesh->ndead = 0; mesh->free_head = 0;   // reuse memory (elems/opposite/cap), restart empty
-    // ... Bowyer-Watson (Task 3), ending with he_compact(mesh, ghost-flag array)
+void mesh_triangulate(mesh_st * m) {
+    static int init = 0; if (!init) { exactinit(); init = 1; }
+    m->nelems = 0; m->ndead = 0; m->free_head = 0;               // reuse memory, restart empty
+    uint32_t n = m->nnodes;
+    if (n < 3) return;
+    uint32_t * order = hilbert_order(m->nodes, n);   // REPORT: use order[k]=k to measure the unsorted walk cost
+
+    // ---- Bootstrap: first 3 non-collinear points in insertion order ----
+    uint32_t ia = order[0], ib, ic, k = 1;
+    while (k < n && XY(m,order[k])[0] == XY(m,ia)[0] && XY(m,order[k])[1] == XY(m,ia)[1]) k++;
+    if (k < n) { ib = order[k++]; while (k < n && orient2d(XY(m,ia), XY(m,ib), XY(m,order[k])) == 0) k++; }
+    if (k >= n) { free(order); return; }                          // all coincident/collinear: no 2D mesh
+    ic = order[k];
+    if (orient2d(XY(m,ia), XY(m,ib), XY(m,ic)) < 0) { uint32_t s = ib; ib = ic; ic = s; }
+
+    uint32_t f  = tri_add(m, ia, ib, ic);
+    uint32_t g0 = tri_add(m, ib, ia, HE_GHOST), g1 = tri_add(m, ic, ib, HE_GHOST), g2 = tri_add(m, ia, ic, HE_GHOST);
+    he_link(m, 3*f,   3*g0); he_link(m, 3*f+1, 3*g1); he_link(m, 3*f+2, 3*g2);   // finite <-> ghost
+    he_link(m, 3*g0+1, 3*g2+2); he_link(m, 3*g0+2, 3*g1+1); he_link(m, 3*g1+2, 3*g2+1); // ghost <-> ghost
+
+    // ---- Incremental insertion ----
+    uint32_t last = f, stamp = 0, mcap = 0, ncav = 0, ccap = 0, nb = 0, bcap = 0;
+    uint32_t * mark = NULL, * cav = NULL, * tri_of = malloc((n + 1) * sizeof(uint32_t));
+    bedge_t * bd = NULL;
+    #define VI(v) ((v) == HE_GHOST ? n : (v))                     // slot of the ghost vertex in tri_of
+
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t p = order[i];
+        if (p == ia || p == ib || p == ic) continue;
+        double * pp = XY(m, p);
+
+        uint32_t T = walk(m, last, pp);
+        if (!tri_is_ghost(m, T)) {                                // duplicate point: skip (node stays unreferenced)
+            uint32_t const * v = m->elems + 3*T;
+            if ((XY(m,v[0])[0]==pp[0] && XY(m,v[0])[1]==pp[1]) || (XY(m,v[1])[0]==pp[0] && XY(m,v[1])[1]==pp[1]) ||
+                (XY(m,v[2])[0]==pp[0] && XY(m,v[2])[1]==pp[1])) continue;
+        }
+
+        // Cavity (BFS). mark[t] = 2*stamp: in cavity, 2*stamp+1: tested and rejected. No clearing needed.
+        if (mcap < m->cap) { mark = realloc(mark, m->cap * sizeof(*mark));
+                             memset(mark + mcap, 0, (m->cap - mcap) * sizeof(*mark)); mcap = m->cap; }
+        uint32_t in = 2 * (++stamp);
+        ncav = 0; PUSH(cav, ncav, ccap, T); mark[T] = in;
+        for (uint32_t q = 0; q < ncav; q++)
+            for (int e = 0; e < 3; e++) {
+                uint32_t u = tri_neighbor(m, cav[q], e);
+                if (mark[u] < in) { mark[u] = in + in_circle(m, u, pp); if (mark[u] == in) PUSH(cav, ncav, ccap, u); }
+            }
+
+        // Boundary = half-edges of the cavity whose twin is outside. Record BEFORE deleting (slots get recycled).
+        nb = 0;
+        for (uint32_t q = 0; q < ncav; q++)
+            for (uint32_t he = 3*cav[q]; he < 3*cav[q] + 3; he++)
+                if (mark[m->opposite[he] / 3] != in)
+                    PUSH(bd, nb, bcap, ((bedge_t){ he_org(m,he), he_dst(m,he), 0, m->opposite[he] }));
+        for (uint32_t q = 0; q < ncav; q++) tri_remove(m, cav[q]);
+
+        // Fan: one triangle (a,b,p) per boundary edge, glued to the outside neighbour...
+        for (uint32_t j = 0; j < nb; j++) {
+            uint32_t t = tri_add(m, bd[j].a, bd[j].b, p);
+            he_link(m, he_find(m, t, bd[j].a, bd[j].b), bd[j].twin);
+            bd[j].tri = t; tri_of[VI(bd[j].a)] = t;               // indexed by origin vertex
+            if (!tri_is_ghost(m, t)) last = t;
+        }
+        // ...and to its two fan neighbours: edge b->p of (a,b,p) <-> edge p->b of the triangle whose origin is b.
+        for (uint32_t j = 0; j < nb; j++)
+            he_link(m, he_find(m, bd[j].tri, bd[j].b, p), he_find(m, tri_of[VI(bd[j].b)], p, bd[j].b));
+    }
+
+    // ---- Discard ghosts: exposed edges get opposite = -1 (done by he_compact) ----
+    uint8_t * del = malloc(m->nelems);
+    for (uint32_t t = 0; t < m->nelems; t++) del[t] = !tri_is_dead(m, t) && tri_is_ghost(m, t);
+    he_compact(m, del);
+    free(del); free(order); free(mark); free(cav); free(bd); free(tri_of);
 }
 
 boundary_st mesh_get_boundary(mesh_st const * mesh) {
@@ -142,10 +255,6 @@ uint32_t mesh_delete_elements(mesh_st * mesh, uint8_t const * to_delete) {
     return he_compact(mesh, to_delete);   // twins of removed triangles become -1 automatically
 }
 
-uint32_t mesh_delete_elements(mesh_st* mesh, uint8_t const * to_delete){
-    // Do the thing...
-    return mesh->nelems;
-}
 
 uint32_t mesh_adapt(mesh_st* mesh, double** fields, uint32_t const nfields){
 
