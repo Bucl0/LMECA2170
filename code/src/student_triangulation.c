@@ -208,7 +208,7 @@ void mesh_triangulate(mesh_st * m) {
         for (uint32_t q = 0; q < ncav; q++)
             for (int e = 0; e < 3; e++) {
                 uint32_t u = tri_neighbor(m, cav[q], e);
-                if (mark[u] < in) { mark[u] = in + in_circle(m, u, pp); if (mark[u] == in) PUSH(cav, ncav, ccap, u); }
+                if (mark[u] < in) { mark[u] = in + !in_circle(m, u, pp); if (mark[u] == in) PUSH(cav, ncav, ccap, u); }
             }
 
         // Boundary = half-edges of the cavity whose twin is outside. Record BEFORE deleting (slots get recycled).
