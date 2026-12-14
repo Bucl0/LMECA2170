@@ -1,5 +1,7 @@
 #ifndef __STUDENT_TRIANGULATION_H__
 #define __STUDENT_TRIANGULATION_H__
+#define HE_GHOST UINT32_MAX        // symbolic vertex at infinity (never index coordinates with it)
+#define HE_DEAD  (UINT32_MAX - 1)  // marks a deleted triangle slot
 
 #include <stdint.h>
 
@@ -22,13 +24,57 @@ typedef struct {
 
 // Minimal mesh structure
 typedef struct {
-    // You can modify/add anything you need. e.g. half-edges, boundary, node type, ...
-    double * nodes;      // Coordinates of the mesh nodes in row-major
-    double * size_field; // Target size of the mesh at each node. Size=nnodes
-    uint32_t * elems;    // Triangles of the mesh
-    uint32_t nnodes;     // number of nodes
-    uint32_t nelems;     // number of elems
+    double * nodes;
+    double * size_field;
+    uint32_t * elems;     // 3*nelems vertex ids, CCW. Half-edge 3t+k goes elems[3t+k] -> elems[3t+(k+1)%3]
+    int32_t * opposite;   // 3*nelems twin half-edge, or -1 on the boundary
+    uint32_t nnodes;
+    uint32_t nelems;      // number of triangle SLOTS used (live + dead); = live count after he_compact
+    uint32_t cap;         // allocated triangle slots
+    uint32_t ndead;       // dead slots waiting in the free list
+    uint32_t free_head;   // free list head, stored as slot+1 (0 = empty, so zero-init is valid)
 } mesh_st;
+
+// ---------- Half-edge queries (inline, no storage for next/prev/tri) ----------
+static inline uint32_t he_tri (uint32_t he) { return he / 3; }
+static inline uint32_t he_next(uint32_t he) { return he % 3 == 2 ? he - 2 : he + 1; }
+static inline uint32_t he_prev(uint32_t he) { return he % 3 == 0 ? he + 2 : he - 1; }
+static inline uint32_t he_org (mesh_st const * m, uint32_t he) { return m->elems[he]; }
+static inline uint32_t he_dst (mesh_st const * m, uint32_t he) { return m->elems[he_next(he)]; }
+static inline int32_t  he_twin(mesh_st const * m, uint32_t he) { return m->opposite[he]; }
+
+// Link two half-edges as twins (b may be -1 for a boundary edge)
+static inline void he_link(mesh_st * m, uint32_t a, int32_t b) {
+    m->opposite[a] = b;
+    if (b >= 0) m->opposite[b] = (int32_t)a;
+}
+
+static inline int tri_is_dead (mesh_st const * m, uint32_t t) { return m->elems[3*t]   == HE_DEAD;  }
+static inline int tri_is_ghost(mesh_st const * m, uint32_t t) { return m->elems[3*t+2] == HE_GHOST; }
+
+// Vertices of triangle t, CCW (pointer to 3 consecutive ids)
+static inline uint32_t const * tri_vertices(mesh_st const * m, uint32_t t) { return m->elems + 3*t; }
+
+// Neighbour across edge k of t (edge k = half-edge 3t+k, opposite to vertex (k+2)%3), or -1
+static inline int32_t tri_neighbor(mesh_st const * m, uint32_t t, int k) {
+    int32_t o = m->opposite[3*t + k];
+    return o < 0 ? -1 : o / 3;
+}
+static inline void tri_neighbors(mesh_st const * m, uint32_t t, int32_t n[3]) {
+    for (int k = 0; k < 3; k++) n[k] = tri_neighbor(m, t, k);
+}
+// The two triangles sharing half-edge he: t[0] is its own, t[1] is across (or -1)
+static inline void he_triangles(mesh_st const * m, uint32_t he, int32_t t[2]) {
+    t[0] = (int32_t)(he / 3);
+    t[1] = tri_neighbor(m, he / 3, he % 3);
+}
+
+// ---------- Non-inline (in the .c) ----------
+uint32_t tri_add (mesh_st * m, uint32_t a, uint32_t b, uint32_t c); // returns slot; ghost rotated to slot 2
+void     tri_remove(mesh_st * m, uint32_t t);                        // frees slot, does NOT touch neighbours
+int32_t  he_find  (mesh_st const * m, uint32_t t, uint32_t a, uint32_t b); // half-edge a->b of t, or -1
+uint32_t he_compact(mesh_st * m, uint8_t const * to_delete);         // squeeze out dead/deleted slots
+
 
 // ============================= Functions ============================
 
