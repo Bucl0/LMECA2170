@@ -91,6 +91,18 @@ void print_usage(void) {
     );
 }
 
+//For debugging 
+static double mesh_area(mesh_st const * m) {   // sum of the finite triangles' areas
+    double s = 0;
+    for (uint32_t t = 0; t < m->nelems; t++) {
+        if (m->elems[3*t] == HE_DEAD) continue;
+        uint32_t const * v = m->elems + 3*t;
+        double const * a = m->nodes + 2*v[0], * b = m->nodes + 2*v[1], * c = m->nodes + 2*v[2];
+        s += 0.5 * ((b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0]));
+    }
+    return s;
+}
+
 
 int main(int argc, char** argv) {
 
@@ -184,6 +196,12 @@ int main(int argc, char** argv) {
                     .nnodes = n, 
                     .nelems = 0};
 
+    // Target edge size = spacing of a regular triangular lattice with the same density as the Fibonacci disk
+    double const h0 = sqrt(2.0 * M_PI * 0.15 * 0.15 / (sqrt(3.0) * n));
+    double const alpha = 3 * h0;      // alpha = c*h (statement 3.3), see the note on c below
+    mesh.size_field = malloc(n * sizeof(double));
+    for (uint32_t i = 0; i < n; ++i) mesh.size_field[i] = h0;
+
     uint8_t* to_delete = NULL;
 
     struct timespec t0, t1;
@@ -209,8 +227,9 @@ int main(int argc, char** argv) {
         memset(to_delete, 0, sizeof(*to_delete)*mesh.nelems);
 
         //mesh_delete_elements(&mesh, to_delete);
-        mesh_alpha_shape(&mesh, NULL, 0.05, ALPHA_AVG);
-
+        mesh_alpha_shape(&mesh, NULL, alpha, ALPHA_AVG);
+        
+        
         if (show_deleted_elems) {
             scene_add_mesh(mesh.nodes, mesh.nnodes, mesh.elems, mesh.nelems, NULL, 0, 0);
             display_continue = display();
@@ -220,8 +239,12 @@ int main(int argc, char** argv) {
         }
 
         // ====================== Adapt the mesh ==============================
+        double A0 = mesh_area(&mesh);
         mesh_adapt(&mesh, NULL, 0);
+        fprintf(stderr, "area before/after adapt: %.12g %.12g Difference: %.12g\n", A0, mesh_area(&mesh), A0 - mesh_area(&mesh));
 
+        nodes = mesh.nodes;   // mesh_adapt reallocates mesh.nodes: refresh the example's pointer
+        mesh.nnodes = n;      // drop the Steiner points: the example re-triangulates only the n advected points 
         // By default only show the final adapted mesh
         scene_add_mesh(mesh.nodes, mesh.nnodes, mesh.elems, mesh.nelems, NULL, 0, 0);
         display_continue = display();
@@ -229,7 +252,8 @@ int main(int argc, char** argv) {
             break;
         }
 
-        advect_node_rk4(nodes, n, dt, t, T);
+        mesh.nnodes = n;                              // drop Steiner points: only the n original points are advected
+        advect_node_rk4(mesh.nodes, n, dt, t, T);     // mesh.nodes is the live pointer (mesh_adapt reallocates it)
 
         timespec_get(&t1, TIME_UTC);
         double const ft = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec)*1e-9;
@@ -241,7 +265,10 @@ int main(int argc, char** argv) {
     display_wait();
 
     free(to_delete);
-    free(nodes);
+    free(mesh.nodes);
+    free(mesh.size_field);
     free(mesh.elems);
+    free(mesh.opposite); 
+    free(mesh.size_field);
     return EXIT_SUCCESS;
 }

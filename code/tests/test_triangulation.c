@@ -1,5 +1,5 @@
 // White-box tests for Tasks 1-3 (half-edge structure, Hilbert order, Bowyer-Watson)
-#include "student_triangulation.c"
+#include "../src/student_triangulation.c"
 #include <stdio.h>
 #include <time.h>
 

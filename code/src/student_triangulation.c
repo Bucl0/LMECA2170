@@ -8,7 +8,7 @@
 
 // Documentation can be found in student_triangulation.h
 
-
+#define CHEW_QUAL_MIN_R   0.5   // quality bound only applies if R > this * h (below: refining would only densify)
 
 // ============================= Half-edge queries ============================
 static void tri_reserve(mesh_st * m) {
@@ -385,7 +385,9 @@ static int tri_bad(mesh_st const * m, uint32_t t) {
     double R, l; if (!tri_rl(m, t, &R, &l)) return 0;
     uint32_t const * v = tri_vertices(m, t);
     double h = (m->size_field[v[0]] + m->size_field[v[1]] + m->size_field[v[2]]) / 3.0;
-    return R > CHEW_RHO * l || R > h;
+    // REPORT (Task 6): deviation from the statement's literal "bad if R/lmin > rho": a skinny triangle already
+    // smaller than the target size is left alone, since inserting its circumcenter creates points denser than h.
+    return R > h || (R > CHEW_RHO * l && R > CHEW_QUAL_MIN_R * h);
 }
 
 void mesh_quality(mesh_st const * m, uint32_t * nbad, double * min_angle_deg) {
@@ -421,6 +423,23 @@ static void circumcenter(double * a, double * b, double * c, double * o) {
 static void blend(double * f, uint32_t nf, uint32_t p, uint32_t const v[3], double const w[3]) {
     for (uint32_t k = 0; k < nf; k++)
         f[nf*p+k] = w[0]*f[nf*v[0]+k] + w[1]*f[nf*v[1]+k] + w[2]*f[nf*v[2]+k];
+}
+
+// Taille par défaut si l'appelant n'en fournit pas: longueur moyenne des arêtes incidentes à chaque nœud.
+static void default_sizes(mesh_st const * m, double * h) {
+    uint32_t * cnt = calloc(m->nnodes, sizeof *cnt);
+    memset(h, 0, m->nnodes * sizeof *h);
+    for (uint32_t t = 0; t < m->nelems; t++) {
+        if (tri_is_dead(m, t)) continue;
+        uint32_t const * v = tri_vertices(m, t);
+        for (int k = 0; k < 3; k++) {
+            uint32_t a = v[k], b = v[(k+1)%3];
+            double l = hypot(XY(m,a)[0] - XY(m,b)[0], XY(m,a)[1] - XY(m,b)[1]);
+            h[a] += l; h[b] += l; cnt[a]++; cnt[b]++;
+        }
+    }
+    for (uint32_t i = 0; i < m->nnodes; i++) if (cnt[i]) h[i] /= cnt[i];
+    free(cnt);
 }
 
 uint32_t mesh_adapt(mesh_st * m, double ** fields, uint32_t const nfields) {
@@ -485,8 +504,10 @@ uint32_t mesh_adapt(mesh_st * m, double ** fields, uint32_t const nfields) {
     }
 
     he_compact(m, NULL);                                         // squeeze out dead slots: contiguous elems/opposite
+    int own_h = (m->size_field == NULL);   // l'appelant n'a pas fourni de champ de taille
     m->nodes      = realloc(m->nodes,      2 * (size_t)m->nnodes * sizeof(double));
     m->size_field = realloc(m->size_field,     (size_t)m->nnodes * sizeof(double));
+    if (own_h) default_sizes(m, m->size_field);
     if (pf) { pf = realloc(pf, (size_t)nfields * m->nnodes * sizeof(double)); *fields = pf; }
 
     #ifdef REFINE_LOG    // REPORT (Task 6): stop reason, counters, exact number of unresolved bad triangles
