@@ -4,7 +4,7 @@
 #define HE_DEAD  (UINT32_MAX - 1)  // marks a deleted triangle slot
 
 #include <stdint.h>
-
+typedef enum { ALPHA_AVG = 0, ALPHA_MIN = 1, ALPHA_MAX = 2 } alpha_rule_et;
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -142,6 +142,15 @@ uint32_t mesh_delete_elements(mesh_st* mesh, uint8_t const * to_delete);
  * @return nadd: The number of added nodes in the mesh
  */
 uint32_t mesh_adapt(mesh_st* mesh, double** fields, uint32_t const nfields);
+
+/* Alpha-shape filter: delete every triangle whose circumradius exceeds its threshold.
+ * @param alpha_i [in]: nodal sizes (nnodes). If NULL, the constant @alpha is used for all triangles.
+ * @param alpha   [in]: global alpha (used only if alpha_i == NULL)
+ * @param rule    [in]: how to aggregate alpha_i over (i,j,k): average / min / max
+ * @return number of remaining elements */
+uint32_t mesh_alpha_shape(mesh_st* mesh, double const* alpha_i, double alpha, alpha_rule_et rule);
+
+
 
 #ifdef __cplusplus
 };

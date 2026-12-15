@@ -259,8 +259,37 @@ boundary_st mesh_get_boundary(mesh_st const * mesh) {
                           .nnodes = mesh->nnodes, .nedges = cnt };
 }
 
-uint32_t mesh_delete_elements(mesh_st * mesh, uint8_t const * to_delete) {
-    return he_compact(mesh, to_delete);   // twins of removed triangles become -1 automatically
+uint32_t mesh_delete_elements(mesh_st* mesh, uint8_t const * to_delete){
+    return he_compact(mesh, to_delete);
+}
+
+uint32_t mesh_alpha_shape(mesh_st* mesh, double const* alpha_i, double alpha, alpha_rule_et rule) {
+    uint8_t* del = malloc(mesh->nelems);
+    if (!del) return mesh->nelems;
+    double const* X = mesh->nodes;
+    for (uint32_t t = 0; t < mesh->nelems; t++) {
+        if (tri_is_dead(mesh, t) || tri_is_ghost(mesh, t)) { del[t] = 1; continue; }
+        uint32_t const* v = tri_vertices(mesh, t);
+        double ax = X[2*v[0]], ay = X[2*v[0]+1];
+        double bx = X[2*v[1]], by = X[2*v[1]+1];
+        double cx = X[2*v[2]], cy = X[2*v[2]+1];
+        // R = |ab||bc||ca| / (2|cross|)  <=>  la2*lb2*lc2 <= 4 a^2 cross^2  (no sqrt, no division)
+        double cross = (bx-ax)*(cy-ay) - (by-ay)*(cx-ax);   // = 2*area
+        double l2 = ((bx-ax)*(bx-ax) + (by-ay)*(by-ay))
+                  * ((cx-bx)*(cx-bx) + (cy-by)*(cy-by))
+                  * ((ax-cx)*(ax-cx) + (ay-cy)*(ay-cy));
+        double a = alpha;
+        if (alpha_i) {
+            double x = alpha_i[v[0]], y = alpha_i[v[1]], z = alpha_i[v[2]];
+            a = rule == ALPHA_MIN ? fmin(fmin(x, y), z)
+              : rule == ALPHA_MAX ? fmax(fmax(x, y), z)
+              : (x + y + z) / 3.0;
+        }
+        del[t] = !(l2 <= 4.0 * a * a * cross * cross);       // flat triangle (cross=0) => R=inf => deleted
+    }
+    uint32_t n = mesh_delete_elements(mesh, del);
+    free(del);
+    return n;
 }
 
 

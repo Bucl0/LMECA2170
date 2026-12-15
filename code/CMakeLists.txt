@@ -107,6 +107,65 @@ if(APPLE)
     target_compile_definitions(geonum PRIVATE GL_SILENCE_DEPRECATION)  # OpenGL is deprecated on macOS
 endif()
 
+# =================== Special compilation flags ==========================
+set_source_files_properties(src/predicates.c PROPERTIES
+    COMPILE_FLAGS "-fno-sanitize=address -fno-sanitize=undefined -w -O2")
+
+# =================== Tests ==============================================
+include(CTest)
+
+if(BUILD_TESTING)
+    # The triangulation test includes student_triangulation.c directly so it
+    # can exercise its internal helpers. Compile predicates separately.
+    add_executable(test_triangulation_san
+        tests/test_triangulation.c
+        src/predicates.c
+    )
+    add_executable(test_triangulation_fast
+        tests/test_triangulation.c
+        src/predicates.c
+    )
+    add_executable(test_triangulation_unsorted
+        tests/test_triangulation.c
+        src/predicates.c
+    )
+
+    # The alpha test uses the public triangulation API and its implementation.
+    add_executable(test_alpha
+        tests/test_alpha.c
+        src/student_triangulation.c
+        src/predicates.c
+    )
+
+    foreach(test_target IN ITEMS
+            test_triangulation_san
+            test_triangulation_fast
+            test_triangulation_unsorted
+            test_alpha)
+        target_include_directories(${test_target} PRIVATE src include)
+        if(UNIX)
+            target_link_libraries(${test_target} PRIVATE m)
+        endif()
+    endforeach()
+    target_compile_definitions(test_triangulation_unsorted PRIVATE UNSORTED_INSERTION)
+
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_triangulation_san PRIVATE
+            -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
+            -Wall -Wextra
+        )
+        target_link_options(test_triangulation_san PRIVATE -fsanitize=address,undefined)
+
+        target_compile_options(test_triangulation_fast PRIVATE -O2)
+        target_compile_options(test_triangulation_unsorted PRIVATE -O2)
+    endif()
+
+    add_test(NAME triangulation_sanitized COMMAND test_triangulation_san)
+    add_test(NAME triangulation_fast COMMAND test_triangulation_fast)
+    add_test(NAME triangulation_unsorted COMMAND test_triangulation_unsorted)
+    add_test(NAME alpha COMMAND test_alpha)
+endif()
+
 # Look for a CMakeLists.txt in ./exec/
 add_subdirectory(exec/)
 
