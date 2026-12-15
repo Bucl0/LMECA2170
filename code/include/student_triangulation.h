@@ -156,6 +156,12 @@ uint32_t mesh_alpha_shape(mesh_st* mesh, double const* alpha_i, double alpha, al
  * and minimum angle in degrees. Use it before/after mesh_adapt for Task 7. */
 void mesh_quality(mesh_st const * mesh, uint32_t * nbad, double * min_angle_deg);
 
+/* Remove nodes closer than factor*h (mean of the two nodal sizes) to an already kept node.
+ * Nodes are scanned in index order, so original particles are kept over later Steiner points.
+ * Compacts nodes, size_field and fields (node-major, nfields per node). The element array is NOT
+ * updated: call mesh_triangulate afterwards. Returns the number of removed nodes. */
+uint32_t mesh_coarsen(mesh_st * mesh, double * fields, uint32_t nfields, double factor);
+
 
 #ifdef __cplusplus
 };

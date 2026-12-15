@@ -4,6 +4,10 @@
 #include <math.h>
 #include <stdio.h>
 
+
+//#define REFINE_LOG //to delete, for debugging purposes only, to be able to see the refinement process in the terminal
+
+
 #define HILBERT_ORDER 16u   // fixed depth: 2^16 x 2^16 grid -> 32-bit key
 
 // Documentation can be found in student_triangulation.h
@@ -517,4 +521,39 @@ uint32_t mesh_adapt(mesh_st * m, double ** fields, uint32_t const nfields) {
     #endif
     ins_free(&c); free(stk);
     return nadd;
+}
+
+// Coarsen the mesh by removing nodes that are too close to each other (factor * h_i).
+uint32_t mesh_coarsen(mesh_st * m, double * f, uint32_t nf, double factor) {
+    uint32_t n = m->nnodes; if (n < 2) return 0;
+    double * X = m->nodes, xmin = X[0], xmax = X[0], ymin = X[1], ymax = X[1], hmax = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        xmin = fmin(xmin, X[2*i]); xmax = fmax(xmax, X[2*i]);
+        ymin = fmin(ymin, X[2*i+1]); ymax = fmax(ymax, X[2*i+1]); hmax = fmax(hmax, m->size_field[i]);
+    }
+    double cs = fmax(factor * hmax, fmax(xmax - xmin, ymax - ymin) / 1024);   // cell >= max search radius; <= 1024^2 cells
+    int nx = (int)((xmax - xmin) / cs) + 1, ny = (int)((ymax - ymin) / cs) + 1;
+    int32_t * head = malloc((size_t)nx * ny * sizeof *head), * nxt = malloc(n * sizeof *nxt);
+    uint32_t * map = malloc(n * sizeof *map), k = 0;
+    memset(head, 0xff, (size_t)nx * ny * sizeof *head);                      // all -1
+    for (uint32_t i = 0; i < n; i++) {
+        int cx = (int)((X[2*i] - xmin) / cs), cy = (int)((X[2*i+1] - ymin) / cs), drop = 0;
+        for (int y = cy > 0 ? cy-1 : 0; y <= cy+1 && y < ny && !drop; y++)
+            for (int x = cx > 0 ? cx-1 : 0; x <= cx+1 && x < nx && !drop; x++)
+                for (int32_t j = head[y*nx + x]; j >= 0 && !drop; j = nxt[j]) {
+                    double r = factor * 0.5 * (m->size_field[i] + m->size_field[j]);
+                    drop = (X[2*i]-X[2*j])*(X[2*i]-X[2*j]) + (X[2*i+1]-X[2*j+1])*(X[2*i+1]-X[2*j+1]) < r*r;
+                }
+        if (drop) { map[i] = HE_GHOST; continue; }
+        nxt[i] = head[cy*nx + cx]; head[cy*nx + cx] = (int32_t)i; map[i] = k++;   // map[i] <= i: in-place compaction
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        if (map[i] == HE_GHOST) continue;
+        uint32_t o = map[i];
+        X[2*o] = X[2*i]; X[2*o+1] = X[2*i+1]; m->size_field[o] = m->size_field[i];
+        if (f) for (uint32_t q = 0; q < nf; q++) f[nf*o+q] = f[nf*i+q];
+    }
+    free(head); free(nxt); free(map);
+    m->nnodes = k; m->nelems = 0; m->ndead = 0; m->free_head = 0;           // elems refer to old ids: invalid now
+    return n - k;
 }
