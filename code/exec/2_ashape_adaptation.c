@@ -244,16 +244,15 @@ int main(int argc, char** argv) {
         fprintf(stderr, "area before/after adapt: %.12g %.12g Difference: %.12g\n", A0, mesh_area(&mesh), A0 - mesh_area(&mesh));
 
         nodes = mesh.nodes;   // mesh_adapt reallocates mesh.nodes: refresh the example's pointer
-        mesh.nnodes = n;      // drop the Steiner points: the example re-triangulates only the n advected points 
+        //mesh.nnodes = n;      // drop the Steiner points: the example re-triangulates only the n advected points 
+
         // By default only show the final adapted mesh
         scene_add_mesh(mesh.nodes, mesh.nnodes, mesh.elems, mesh.nelems, NULL, 0, 0);
         display_continue = display();
         if (!display_continue) {
             break;
         }
-
-        mesh.nnodes = n;                              // drop Steiner points: only the n original points are advected
-        advect_node_rk4(mesh.nodes, n, dt, t, T);     // mesh.nodes is the live pointer (mesh_adapt reallocates it)
+        advect_node_rk4(mesh.nodes, mesh.nnodes, dt, t, T);     // mesh.nodes is the live pointer (mesh_adapt reallocates it)
 
         timespec_get(&t1, TIME_UTC);
         double const ft = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec)*1e-9;
