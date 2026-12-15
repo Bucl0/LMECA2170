@@ -93,11 +93,19 @@ static int cmp_u64(const void * a, const void * b) {
 
 // Returns a malloc'd permutation: order[k] = index of the k-th point to insert.
 static uint32_t * hilbert_order(double const * nodes, uint32_t n) {
+    #ifdef UNSORTED_INSERTION   // REPORT (Task 2): build with -DUNSORTED_INSERTION to measure the unsorted walk cost
+        uint32_t * id = malloc((size_t)n * sizeof(uint32_t));
+        for (uint32_t i = 0; i < n; i++) id[i] = i;
+            return id;
+    #endif
+    // ... rest unchanged
     double xmin = nodes[0], xmax = nodes[0], ymin = nodes[1], ymax = nodes[1];
     for (uint32_t i = 1; i < n; i++) {
         double x = nodes[2*i], y = nodes[2*i+1];
-        if (x < xmin) xmin = x; if (x > xmax) xmax = x;
-        if (y < ymin) ymin = y; if (y > ymax) ymax = y;
+        if (x < xmin) xmin = x; 
+        if (x > xmax) xmax = x;
+        if (y < ymin) ymin = y; 
+        if (y > ymax) ymax = y;
     }
     double ext = fmax(xmax - xmin, ymax - ymin);
     double scale = ext > 0 ? ((1u << HILBERT_ORDER) - 1) / ext : 0.0;  // same scale on x and y

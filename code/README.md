@@ -4,6 +4,16 @@ Starter code for the numerical geometry project.
 
 
 --- 
+# Temporary : how to run tests
+Triangulation : 
+'''sh
+gcc -O2 -w -c src/predicates.c -o predicates.o
+gcc -g -O1 -fsanitize=address,undefined -Wall -Wextra -Isrc -Iinclude tests/test_triangulation.c predicates.o -lm -o test_san && ./test_san
+gcc -O2 -Isrc -Iinclude tests/test_triangulation.c predicates.o -lm -o test_fast && ./test_fast
+gcc -O2 -DUNSORTED_INSERTION -Isrc -Iinclude tests/test_triangulation.c predicates.o -lm -o test_unsorted && ./test_unsorted
+'''
+
+
 
 # Disclaimers
 
