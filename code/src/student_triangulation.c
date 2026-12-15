@@ -137,7 +137,8 @@ static uint32_t rng_state = 2463534242u;
 static inline uint32_t rng(void) { uint32_t x = rng_state; x ^= x<<13; x ^= x>>17; x ^= x<<5; return rng_state = x; }
 
 // Stochastic visibility walk (remembering: never re-tests the edge we came through)
-static uint32_t walk(mesh_st const * m, uint32_t t, double * p) {
+// If the walk would cross a protected edge (opposite < 0), it stops and writes the half-edge in *blk (else *blk is left untouched).
+static uint32_t walk(mesh_st const * m, uint32_t t, double * p, int32_t * blk) {
     uint32_t from = UINT32_MAX;
     for (;;) {
         uint32_t const * v = m->elems + 3*t;
@@ -145,12 +146,16 @@ static uint32_t walk(mesh_st const * m, uint32_t t, double * p) {
             if (orient2d(XY(m,v[0]), XY(m,v[1]), p) > 0) return t;
             from = t; t = tri_neighbor(m, t, 0); walk_steps++; continue;
         }
-        uint32_t r = rng() % 3, next = UINT32_MAX;                // random starting edge
-        for (uint32_t i = 0; i < 3 && next == UINT32_MAX; i++) {
-            uint32_t k = (r + i) % 3, nb = tri_neighbor(m, t, k);
-            if (nb != from && orient2d(XY(m,v[k]), XY(m,v[(k+1)%3]), p) < 0) next = nb;
+        uint32_t r = rng() % 3; int32_t next = -1;                // random starting edge
+        for (uint32_t i = 0; i < 3 && next < 0; i++) {
+            uint32_t k = (r + i) % 3; int32_t nb = tri_neighbor(m, t, k);
+            if (nb >= 0 && (uint32_t)nb == from) continue;
+            if (orient2d(XY(m,v[k]), XY(m,v[(k+1)%3]), p) < 0) {
+                if (nb < 0) { *blk = 3*t + k; return t; }         // protected edge in the way
+                next = nb;
+            }
         }
-        if (next == UINT32_MAX) return t;                         // p inside (or on) t
+        if (next < 0) return t;                                   // p inside (or on) t
         from = t; t = next; walk_steps++;
     }
 }
@@ -168,82 +173,139 @@ static int in_circle(mesh_st const * m, uint32_t t, double * p) {
 
 
 
-typedef struct { uint32_t a, b, tri; int32_t twin; } bedge_t;   // cavity boundary edge
+typedef struct { uint32_t a, b, tri, he; int32_t twin; } bedge_t;   // cavity boundary edge
+
+typedef enum { INS_OK = 0, INS_DUP, INS_OUTSIDE, INS_ENCROACH, INS_REJECT } ins_status_et;
+
+// Scratch buffers shared by every insertion (Bowyer-Watson and Chew refinement).
+typedef struct {
+    uint32_t nmax;      // upper bound on node ids; slot nmax of tri_of is the ghost vertex
+    int      validate;  // 1: protected-boundary checks (refinement), 0: plain Bowyer-Watson (ghosts)
+    uint32_t last;      // walk start hint: set it before calling insert_point; updated after each insertion
+    uint32_t stamp, mcap, ncav, ccap, nb, bcap;
+    uint32_t * mark, * cav, * tri_of;
+    bedge_t  * bd;      // after INS_OK: bd[0..nb).tri = created triangles (HE_DEAD for the skipped edge)
+    int32_t    enc;     // after INS_OUTSIDE/INS_ENCROACH: protected half-edge to split (-1: none)
+} ins_ctx_t;
+
+static void ins_init(ins_ctx_t * c, uint32_t nmax, int validate) {
+    *c = (ins_ctx_t){ .nmax = nmax, .validate = validate };
+    c->tri_of = malloc(((size_t)nmax + 1) * sizeof(uint32_t));
+}
+static void ins_free(ins_ctx_t * c) { free(c->mark); free(c->cav); free(c->bd); free(c->tri_of); }
+
+#define VI(c,v) ((v) == HE_GHOST ? (c)->nmax : (v))
+
+// Insert node p (coordinates already in m->nodes), starting the walk at c->last.
+//  skip_he >= 0: p splits the protected edge skip_he: no walk, edge skipped in the fan.
+//  Nothing is modified unless INS_OK is returned (validate, then commit).
+static ins_status_et insert_point(mesh_st * m, ins_ctx_t * c, uint32_t p, int32_t skip_he) {
+    double * pp = XY(m, p);
+    uint32_t T;
+    if (skip_he >= 0) T = he_tri(skip_he);
+    else {
+        int32_t blk = -1;
+        T = walk(m, c->last, pp, &blk);
+        if (blk >= 0) { c->enc = blk; return INS_OUTSIDE; }      // beyond a protected edge
+        if (!tri_is_ghost(m, T)) {                                // duplicate point: skip
+            uint32_t const * v = m->elems + 3*T;
+            for (int k = 0; k < 3; k++) if (XY(m,v[k])[0] == pp[0] && XY(m,v[k])[1] == pp[1]) return INS_DUP;
+        }
+    }
+
+    // Cavity (BFS). mark[t] = 2*stamp: in cavity, 2*stamp+1: tested and rejected. Protected edges are never crossed.
+    if (c->mcap < m->cap) { c->mark = realloc(c->mark, m->cap * sizeof(*c->mark));
+                            memset(c->mark + c->mcap, 0, (m->cap - c->mcap) * sizeof(*c->mark)); c->mcap = m->cap; }
+    uint32_t in = 2 * (++c->stamp);
+    c->ncav = 0; PUSH(c->cav, c->ncav, c->ccap, T); c->mark[T] = in;
+    for (uint32_t q = 0; q < c->ncav; q++)
+        for (int e = 0; e < 3; e++) {
+            int32_t u = tri_neighbor(m, c->cav[q], e);
+            if (u < 0 || c->mark[u] >= in) continue;
+            c->mark[u] = in + !in_circle(m, u, pp);
+            if (c->mark[u] == in) PUSH(c->cav, c->ncav, c->ccap, (uint32_t)u);
+        }
+
+    // Boundary = half-edges whose twin is outside the cavity or absent (protected). Recorded BEFORE deleting.
+    c->nb = 0;
+    for (uint32_t q = 0; q < c->ncav; q++)
+        for (uint32_t he = 3*c->cav[q]; he < 3*c->cav[q] + 3; he++) {
+            int32_t o = m->opposite[he];
+            if (o < 0 || c->mark[o/3] != in)
+                PUSH(c->bd, c->nb, c->bcap, ((bedge_t){ he_org(m,he), he_dst(m,he), 0, he, o }));
+        }
+
+    // Validation (refinement only): encroachment first, then visibility of every boundary edge from p.
+    if (c->validate)
+        for (uint32_t j = 0; j < c->nb; j++) {
+            bedge_t * e = &c->bd[j];
+            if ((int32_t)e->he == skip_he) continue;
+            double * a = XY(m,e->a), * b = XY(m,e->b);
+            int prot = e->twin < 0;
+            if (prot && (pp[0]-a[0])*(pp[0]-b[0]) + (pp[1]-a[1])*(pp[1]-b[1]) < 0)
+                { c->enc = e->he; return INS_ENCROACH; }          // p inside the diametral circle
+            if (orient2d(a, b, pp) <= 0)                          // cavity not star-shaped from p
+                { c->enc = prot ? (int32_t)e->he : -1; return prot ? INS_OUTSIDE : INS_REJECT; }
+        }
+
+    // ---- Commit ----
+    uint32_t skip_a = skip_he >= 0 ? he_org(m, skip_he) : 0;     // read before the slot is overwritten
+    for (uint32_t q = 0; q < c->ncav; q++) tri_remove(m, c->cav[q]);
+    if (skip_he >= 0) c->tri_of[VI(c, skip_a)] = HE_DEAD;        // no fan triangle starts at the skipped edge
+
+    // Fan: one triangle (a,b,p) per boundary edge, glued to the outside neighbour (or -1 if protected)...
+    for (uint32_t j = 0; j < c->nb; j++) {
+        bedge_t * e = &c->bd[j];
+        if ((int32_t)e->he == skip_he) { e->tri = HE_DEAD; continue; }
+        uint32_t t = tri_add(m, e->a, e->b, p);
+        he_link(m, he_find(m, t, e->a, e->b), e->twin);
+        e->tri = t; c->tri_of[VI(c, e->a)] = t;                   // indexed by origin vertex
+        if (!tri_is_ghost(m, t)) c->last = t;
+    }
+    // ...and to its fan neighbours: edge b->p of (a,b,p) <-> edge p->b of the triangle whose origin is b.
+    // Missing partner (split edge): the new edges a->p and p->b stay at -1, i.e. become protected.
+    for (uint32_t j = 0; j < c->nb; j++) {
+        bedge_t * e = &c->bd[j];
+        if (e->tri == HE_DEAD) continue;
+        uint32_t u = c->tri_of[VI(c, e->b)];
+        if (u == HE_DEAD) continue;
+        he_link(m, he_find(m, e->tri, e->b, p), he_find(m, u, p, e->b));
+    }
+    return INS_OK;
+}
 
 void mesh_triangulate(mesh_st * m) {
     static int init = 0; if (!init) { exactinit(); init = 1; }
     m->nelems = 0; m->ndead = 0; m->free_head = 0;               // reuse memory, restart empty
     uint32_t n = m->nnodes;
     if (n < 3) return;
-    uint32_t * order = hilbert_order(m->nodes, n);   // REPORT: use order[k]=k to measure the unsorted walk cost
+    uint32_t * order = hilbert_order(m->nodes, n);
 
-    // ---- Bootstrap: first 3 non-collinear points in insertion order ----
+    // ---- Bootstrap: unchanged ----
     uint32_t ia = order[0], ib, ic, k = 1;
     while (k < n && XY(m,order[k])[0] == XY(m,ia)[0] && XY(m,order[k])[1] == XY(m,ia)[1]) k++;
     if (k < n) { ib = order[k++]; while (k < n && orient2d(XY(m,ia), XY(m,ib), XY(m,order[k])) == 0) k++; }
-    if (k >= n) { free(order); return; }                          // all coincident/collinear: no 2D mesh
+    if (k >= n) { free(order); return; }
     ic = order[k];
     if (orient2d(XY(m,ia), XY(m,ib), XY(m,ic)) < 0) { uint32_t s = ib; ib = ic; ic = s; }
 
     uint32_t f  = tri_add(m, ia, ib, ic);
     uint32_t g0 = tri_add(m, ib, ia, HE_GHOST), g1 = tri_add(m, ic, ib, HE_GHOST), g2 = tri_add(m, ia, ic, HE_GHOST);
-    he_link(m, 3*f,   3*g0); he_link(m, 3*f+1, 3*g1); he_link(m, 3*f+2, 3*g2);   // finite <-> ghost
-    he_link(m, 3*g0+1, 3*g2+2); he_link(m, 3*g0+2, 3*g1+1); he_link(m, 3*g1+2, 3*g2+1); // ghost <-> ghost
+    he_link(m, 3*f,   3*g0); he_link(m, 3*f+1, 3*g1); he_link(m, 3*f+2, 3*g2);
+    he_link(m, 3*g0+1, 3*g2+2); he_link(m, 3*g0+2, 3*g1+1); he_link(m, 3*g1+2, 3*g2+1);
 
-    // ---- Incremental insertion ----
-    uint32_t last = f, stamp = 0, mcap = 0, ncav = 0, ccap = 0, nb = 0, bcap = 0;
-    uint32_t * mark = NULL, * cav = NULL, * tri_of = malloc((n + 1) * sizeof(uint32_t));
-    bedge_t * bd = NULL;
-    #define VI(v) ((v) == HE_GHOST ? n : (v))                     // slot of the ghost vertex in tri_of
-
+    // ---- Incremental insertion: duplicates (INS_DUP) leave the node unreferenced ----
+    ins_ctx_t c; ins_init(&c, n, 0); c.last = f;
     for (uint32_t i = 0; i < n; i++) {
         uint32_t p = order[i];
-        if (p == ia || p == ib || p == ic) continue;
-        double * pp = XY(m, p);
-
-        uint32_t T = walk(m, last, pp);
-        if (!tri_is_ghost(m, T)) {                                // duplicate point: skip (node stays unreferenced)
-            uint32_t const * v = m->elems + 3*T;
-            if ((XY(m,v[0])[0]==pp[0] && XY(m,v[0])[1]==pp[1]) || (XY(m,v[1])[0]==pp[0] && XY(m,v[1])[1]==pp[1]) ||
-                (XY(m,v[2])[0]==pp[0] && XY(m,v[2])[1]==pp[1])) continue;
-        }
-
-        // Cavity (BFS). mark[t] = 2*stamp: in cavity, 2*stamp+1: tested and rejected. No clearing needed.
-        if (mcap < m->cap) { mark = realloc(mark, m->cap * sizeof(*mark));
-                             memset(mark + mcap, 0, (m->cap - mcap) * sizeof(*mark)); mcap = m->cap; }
-        uint32_t in = 2 * (++stamp);
-        ncav = 0; PUSH(cav, ncav, ccap, T); mark[T] = in;
-        for (uint32_t q = 0; q < ncav; q++)
-            for (int e = 0; e < 3; e++) {
-                uint32_t u = tri_neighbor(m, cav[q], e);
-                if (mark[u] < in) { mark[u] = in + !in_circle(m, u, pp); if (mark[u] == in) PUSH(cav, ncav, ccap, u); }
-            }
-
-        // Boundary = half-edges of the cavity whose twin is outside. Record BEFORE deleting (slots get recycled).
-        nb = 0;
-        for (uint32_t q = 0; q < ncav; q++)
-            for (uint32_t he = 3*cav[q]; he < 3*cav[q] + 3; he++)
-                if (mark[m->opposite[he] / 3] != in)
-                    PUSH(bd, nb, bcap, ((bedge_t){ he_org(m,he), he_dst(m,he), 0, m->opposite[he] }));
-        for (uint32_t q = 0; q < ncav; q++) tri_remove(m, cav[q]);
-
-        // Fan: one triangle (a,b,p) per boundary edge, glued to the outside neighbour...
-        for (uint32_t j = 0; j < nb; j++) {
-            uint32_t t = tri_add(m, bd[j].a, bd[j].b, p);
-            he_link(m, he_find(m, t, bd[j].a, bd[j].b), bd[j].twin);
-            bd[j].tri = t; tri_of[VI(bd[j].a)] = t;               // indexed by origin vertex
-            if (!tri_is_ghost(m, t)) last = t;
-        }
-        // ...and to its two fan neighbours: edge b->p of (a,b,p) <-> edge p->b of the triangle whose origin is b.
-        for (uint32_t j = 0; j < nb; j++)
-            he_link(m, he_find(m, bd[j].tri, bd[j].b, p), he_find(m, tri_of[VI(bd[j].b)], p, bd[j].b));
+        if (p != ia && p != ib && p != ic) insert_point(m, &c, p, -1);
     }
 
-    // ---- Discard ghosts: exposed edges get opposite = -1 (done by he_compact) ----
+    // ---- Discard ghosts ----
     uint8_t * del = malloc(m->nelems);
     for (uint32_t t = 0; t < m->nelems; t++) del[t] = !tri_is_dead(m, t) && tri_is_ghost(m, t);
     he_compact(m, del);
-    free(del); free(order); free(mark); free(cav); free(bd); free(tri_of);
+    free(del); free(order); ins_free(&c);
 }
 
 boundary_st mesh_get_boundary(mesh_st const * mesh) {
