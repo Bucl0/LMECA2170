@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdio.h>
 
 #define HILBERT_ORDER 16u   // fixed depth: 2^16 x 2^16 grid -> 32-bit key
 
@@ -186,6 +187,7 @@ typedef struct {
     uint32_t * mark, * cav, * tri_of;
     bedge_t  * bd;      // after INS_OK: bd[0..nb).tri = created triangles (HE_DEAD for the skipped edge)
     int32_t    enc;     // after INS_OUTSIDE/INS_ENCROACH: protected half-edge to split (-1: none)
+        uint32_t tv[3];     // vertices of the triangle that contained p (field interpolation after the commit)
 } ins_ctx_t;
 
 static void ins_init(ins_ctx_t * c, uint32_t nmax, int validate) {
@@ -212,6 +214,7 @@ static ins_status_et insert_point(mesh_st * m, ins_ctx_t * c, uint32_t p, int32_
             for (int k = 0; k < 3; k++) if (XY(m,v[k])[0] == pp[0] && XY(m,v[k])[1] == pp[1]) return INS_DUP;
         }
     }
+    memcpy(c->tv, m->elems + 3*T, sizeof c->tv);   // saved now: the slot is overwritten by tri_remove
 
     // Cavity (BFS). mark[t] = 2*stamp: in cavity, 2*stamp+1: tested and rejected. Protected edges are never crossed.
     if (c->mcap < m->cap) { c->mark = realloc(c->mark, m->cap * sizeof(*c->mark));
@@ -355,28 +358,142 @@ uint32_t mesh_alpha_shape(mesh_st* mesh, double const* alpha_i, double alpha, al
 }
 
 
-uint32_t mesh_adapt(mesh_st* mesh, double** fields, uint32_t const nfields){
 
-    // Helper to access the real data.
-    double * nodes = mesh->nodes;
-    double * size_field = mesh->size_field;
-    uint32_t* elems = mesh->elems;
-    double * pfields = (fields != NULL && nfields > 0) ? *fields : NULL;
-    uint32_t nnodes = mesh->nnodes;
-    uint32_t nelems = mesh->nelems;
+// ============================= Chew refinement ============================
+#define CHEW_RHO          1.42   // bad if R/lmin > rho (rho = 1 <=> min angle 30 deg)
+#define CHEW_ADD_FACTOR   2     // max_add  = factor * nnodes   (point-count limit)
+#define CHEW_ITER_FACTOR  10    // max_iter = factor * max_add  (iteration limit)
+#define CHEW_SPLIT_FACTOR 0.1   // a protected edge is split only if |e| > factor * h_e
+#define CHEW_LOG_EVERY    100   // with -DREFINE_LOG: log (n_added, n_bad, min_angle) every N insertions
 
-    // Do the thing...
+// Circumradius and shortest edge of a finite triangle; 0 if degenerate.
+static int tri_rl(mesh_st const * m, uint32_t t, double * R, double * lmin) {
+    uint32_t const * v = tri_vertices(m, t);
+    double * a = XY(m,v[0]), * b = XY(m,v[1]), * c = XY(m,v[2]);
+    double cross = (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0]);
+    double la = (b[0]-a[0])*(b[0]-a[0]) + (b[1]-a[1])*(b[1]-a[1]);
+    double lb = (c[0]-b[0])*(c[0]-b[0]) + (c[1]-b[1])*(c[1]-b[1]);
+    double lc = (a[0]-c[0])*(a[0]-c[0]) + (a[1]-c[1])*(a[1]-c[1]);
+    if (cross == 0) return 0;
+    *R = sqrt(la*lb*lc) / (2*fabs(cross));
+    *lmin = sqrt(fmin(fmin(la, lb), lc));
+    return 1;
+}
 
-    // Do not forget to write the pointer to the double pointer afterward
-    // so that the caller can see you've reallocated data
-    mesh->nodes = nodes;
-    mesh->size_field = size_field;
-    mesh->elems = elems;
-    mesh->nnodes = nnodes;
-    mesh->nelems = nelems;
+// Bad = poor shape (R/lmin) or too big for the target size (R > mean nodal h).
+static int tri_bad(mesh_st const * m, uint32_t t) {
+    double R, l; if (!tri_rl(m, t, &R, &l)) return 0;
+    uint32_t const * v = tri_vertices(m, t);
+    double h = (m->size_field[v[0]] + m->size_field[v[1]] + m->size_field[v[2]]) / 3.0;
+    return R > CHEW_RHO * l || R > h;
+}
 
-    if (fields != NULL && nfields > 0) {
-        *fields = pfields;
+void mesh_quality(mesh_st const * m, uint32_t * nbad, double * min_angle_deg) {
+    *nbad = 0; 
+    *min_angle_deg = 90.0;
+    for (uint32_t t = 0; t < m->nelems; t++) {
+        double R, l; if (tri_is_dead(m, t) || !tri_rl(m, t, &R, &l)) continue;
+        *nbad += tri_bad(m, t);
+        double ang = asin(fmin(1.0, l / (2*R))) * 57.29577951308232;   // sin(theta_min) = lmin / 2R
+        if (ang < *min_angle_deg) *min_angle_deg = ang;
     }
-    return 0;
+}
+
+#ifdef REFINE_LOG
+  #define REFINE_LOG_ON 1
+  static void log_quality(mesh_st const * mm, uint32_t k) {
+      uint32_t nb; double ang; mesh_quality(mm, &nb, &ang);
+      fprintf(stderr, "%u,%u,%.3f\n", k, nb, ang);        // REPORT (Task 6): n_added, n_bad, min angle
+  }
+#else
+  #define REFINE_LOG_ON 0
+  #define log_quality(mm, k) ((void)0)
+#endif
+
+static void circumcenter(double * a, double * b, double * c, double * o) {
+    double bx = b[0]-a[0], by = b[1]-a[1], cx = c[0]-a[0], cy = c[1]-a[1];
+    double d = 2*(bx*cy - by*cx), b2 = bx*bx + by*by, c2 = cx*cx + cy*cy;
+    o[0] = a[0] + (cy*b2 - by*c2) / d;
+    o[1] = a[1] + (bx*c2 - cx*b2) / d;
+}
+
+// f[nf*p+k] = sum_i w[i] * f[nf*v[i]+k]   (node-major layout)
+static void blend(double * f, uint32_t nf, uint32_t p, uint32_t const v[3], double const w[3]) {
+    for (uint32_t k = 0; k < nf; k++)
+        f[nf*p+k] = w[0]*f[nf*v[0]+k] + w[1]*f[nf*v[1]+k] + w[2]*f[nf*v[2]+k];
+}
+
+uint32_t mesh_adapt(mesh_st * m, double ** fields, uint32_t const nfields) {
+    if (m->nelems == 0) return 0;
+    uint32_t n0 = m->nnodes, max_add = CHEW_ADD_FACTOR * n0, nmax = n0 + max_add;
+    double * pf = (fields != NULL && nfields > 0) ? *fields : NULL;
+
+    // One realloc for the whole run (no realloc inside the loop); trimmed at the end.
+    m->nodes      = realloc(m->nodes,      2 * (size_t)nmax * sizeof(double));
+    m->size_field = realloc(m->size_field,     (size_t)nmax * sizeof(double));
+    if (pf) { pf = realloc(pf, (size_t)nfields * nmax * sizeof(double)); *fields = pf; }
+
+    ins_ctx_t c; 
+    ins_init(&c, nmax, 1);
+    uint32_t * stk = NULL, ns = 0, scap = 0;
+    uint32_t nadd = 0, nsplit = 0, nrej = 0, iter = 0, max_iter = CHEW_ITER_FACTOR * max_add;
+    for (uint32_t t = 0; t < m->nelems; t++)
+        if (!tri_is_dead(m, t)) { PUSH(stk, ns, scap, t); c.last = t; }
+
+    // Accept the insertion just committed: new node, and its fan triangles become candidates.
+    #define ACCEPT() do { m->nnodes++; nadd++;                                                       \
+        for (uint32_t j = 0; j < c.nb; j++) if (c.bd[j].tri != HE_DEAD) PUSH(stk, ns, scap, c.bd[j].tri); \
+        if (REFINE_LOG_ON && nadd % CHEW_LOG_EVERY == 0) log_quality(m, nadd); } while (0)
+
+    while (ns && nadd < max_add && iter < max_iter) {
+        iter++;
+        uint32_t t = stk[--ns];
+        if (tri_is_dead(m, t) || !tri_bad(m, t)) continue;       // lazy validation (recycled ids are harmless)
+
+        uint32_t p = m->nnodes;
+        uint32_t const * v = tri_vertices(m, t);
+        circumcenter(XY(m,v[0]), XY(m,v[1]), XY(m,v[2]), XY(m,p));
+        c.last = t;
+        ins_status_et st = insert_point(m, &c, p, -1);
+
+        if (st == INS_OK) {                                      // c inside the domain, no encroachment
+            double w[3], * a = XY(m,c.tv[0]), * b = XY(m,c.tv[1]), * d = XY(m,c.tv[2]), * q = XY(m,p);
+            double det = (b[0]-a[0])*(d[1]-a[1]) - (b[1]-a[1])*(d[0]-a[0]);
+            w[0] = ((b[0]-q[0])*(d[1]-q[1]) - (b[1]-q[1])*(d[0]-q[0])) / det;   // barycentric in the old triangle
+            w[1] = ((d[0]-q[0])*(a[1]-q[1]) - (d[1]-q[1])*(a[0]-q[0])) / det;
+            w[2] = 1 - w[0] - w[1];
+            blend(m->size_field, 1, p, c.tv, w);
+            if (pf) blend(pf, nfields, p, c.tv, w);
+            ACCEPT();
+        } else if (c.enc >= 0 && (st == INS_OUTSIDE || st == INS_ENCROACH)) {
+            // c is beyond / encroaches a protected edge: split that edge at its midpoint instead (if still too long)
+            int32_t he = c.enc; 
+            uint32_t e[3] = { he_org(m, he), he_dst(m, he), he_org(m, he) };
+            double * A = XY(m,e[0]), * B = XY(m,e[1]), h = 0.5 * (m->size_field[e[0]] + m->size_field[e[1]]);
+            double l2 = (B[0]-A[0])*(B[0]-A[0]) + (B[1]-A[1])*(B[1]-A[1]);
+            if (l2 > CHEW_SPLIT_FACTOR*CHEW_SPLIT_FACTOR*h*h) {
+                XY(m,p)[0] = 0.5*(A[0]+B[0]); XY(m,p)[1] = 0.5*(A[1]+B[1]);
+                if (insert_point(m, &c, p, he) == INS_OK) {
+                    double w[3] = { 0.5, 0.5, 0.0 };
+                    blend(m->size_field, 1, p, e, w);
+                    if (pf) blend(pf, nfields, p, e, w);
+                    ACCEPT(); nsplit++;
+                    PUSH(stk, ns, scap, t);                      // retry t now that its blocking edge is split
+                } else nrej++;
+            } else nrej++;                                       // edge already at target size: t stays unresolved
+        } else nrej++;                                           // INS_DUP / INS_REJECT: t stays unresolved
+    }
+
+    he_compact(m, NULL);                                         // squeeze out dead slots: contiguous elems/opposite
+    m->nodes      = realloc(m->nodes,      2 * (size_t)m->nnodes * sizeof(double));
+    m->size_field = realloc(m->size_field,     (size_t)m->nnodes * sizeof(double));
+    if (pf) { pf = realloc(pf, (size_t)nfields * m->nnodes * sizeof(double)); *fields = pf; }
+
+    #ifdef REFINE_LOG    // REPORT (Task 6): stop reason, counters, exact number of unresolved bad triangles
+    { uint32_t nb; double ang; mesh_quality(m, &nb, &ang);
+      fprintf(stderr, "# refine: stop=%s added=%u splits=%u rejected=%u iter=%u unresolved_bad=%u min_angle=%.2f\n",
+              !ns ? "converged" : nadd >= max_add ? "point_limit" : "iter_limit", nadd, nsplit, nrej, iter, nb, ang); }
+    #endif
+    ins_free(&c); free(stk);
+    return nadd;
 }

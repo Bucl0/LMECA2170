@@ -208,7 +208,8 @@ int main(int argc, char** argv) {
         to_delete = to_delete_realloc;
         memset(to_delete, 0, sizeof(*to_delete)*mesh.nelems);
 
-        mesh_delete_elements(&mesh, to_delete);
+        //mesh_delete_elements(&mesh, to_delete);
+        mesh_alpha_shape(&mesh, NULL, 0.05, ALPHA_AVG);
 
         if (show_deleted_elems) {
             scene_add_mesh(mesh.nodes, mesh.nnodes, mesh.elems, mesh.nelems, NULL, 0, 0);
