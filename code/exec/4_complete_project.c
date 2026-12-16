@@ -25,6 +25,7 @@ void print_usage(void) {
 }
 
 
+
 mesh_st read_mesh_from_file(char const* fname) {
     // Read an initial mesh if you want.
     // This will allow you to generate a bunch of initial meshes and not recompile 
@@ -64,12 +65,216 @@ boundary_st read_boundary_from_file(char const* fname) {
     return (boundary_st) {0};
 }
 
+#include <float.h>
+#include "student_spatial_search.h"
+
+#define BETA      0.5    // CFL: Umax*dt/hmin <= BETA
+#define ALPHA_C   1.2    // alpha_i = ALPHA_C * h_i
+#define COARSEN_F 0.5    // mesh_coarsen: drop a node closer than COARSEN_F*h to a kept one
+#define WALL_TOL  0.5    // fluid-boundary node is WALL if dist to a solid edge < WALL_TOL*h_i
+#define WALL_EPS  1e-3   // clearance left to the wall after a collision: WALL_EPS*h_i
+#define DT_FLOOR  1e-2   // dt >= DT_FLOOR*dt_max (slivers can make hmin collapse)
+
+
+static uint32_t uf_find(uint32_t * p, uint32_t x) { while (p[x] != x) { p[x] = p[p[x]]; x = p[x]; } return x; }
+// REPORT (Task 9, time step): dt solves (Umax + |g| dt) dt = BETA*hmin, i.e. the CFL guideline applied to the
+// velocity expected AFTER the step (with Umax = 0 the first step would otherwise jump by ~g dt^2 >> hmin).
+// hmin = min triangle altitude = min over triangles of 2*area / longest edge. Clamped to [DT_FLOOR*dt_max, dt_max].
+static double choose_dt(mesh_st const * m, double const * uvp, double const * g, double dt_max) {
+    double hmin = DBL_MAX, U2 = 0;
+    for (uint32_t t = 0; t < m->nelems; t++) {
+        uint32_t const * v = tri_vertices(m, t);
+        double const * a = m->nodes + 2*v[0], * b = m->nodes + 2*v[1], * c = m->nodes + 2*v[2];
+        double cross = fabs((b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0]));
+        double l2 = fmax(fmax((b[0]-a[0])*(b[0]-a[0]) + (b[1]-a[1])*(b[1]-a[1]),
+                              (c[0]-b[0])*(c[0]-b[0]) + (c[1]-b[1])*(c[1]-b[1])),
+                              (a[0]-c[0])*(a[0]-c[0]) + (a[1]-c[1])*(a[1]-c[1]));
+        if (l2 > 0) hmin = fmin(hmin, cross / sqrt(l2));
+        for (int k = 0; k < 3; k++) U2 = fmax(U2, uvp[3*v[k]]*uvp[3*v[k]] + uvp[3*v[k]+1]*uvp[3*v[k]+1]);
+    }
+    if (hmin == DBL_MAX) return dt_max;                       // no triangle: only free particles
+    double U = sqrt(U2), a = hypot(g[0], g[1]);
+    double dt = 2*BETA*hmin / (U + sqrt(U*U + 4*a*BETA*hmin));
+    return fmin(dt_max, fmax(dt, DT_FLOOR * dt_max));
+}
+
+// REPORT (Task 9, classification): nodes of the fluid-mesh boundary (edges with no opposite) are WALL if the
+// nearest solid edge is closer than WALL_TOL*h_i, FREE_SURFACE otherwise; all other nodes are BULK.
+// REPORT (Task 9, free particles): the solver needs every node in a triangle, so it only sees the sub-mesh of
+// nodes used by a triangle. Nodes in no triangle (droplets, duplicates) are kept as ballistic particles (u += g dt).
+// Fields (u,v,p) and sizes travel with the node ids; Steiner points get them from mesh_adapt (barycentric blend).
+static int fluid_solve(solver_st * s, mesh_st const * m, quadtree_st const * qt,
+                       physical_props_st const * pr, double * uvp) {
+    uint32_t n = m->nnodes, ne = m->nelems, nc = 0, nb = 0;
+    uint32_t * map = malloc(n * sizeof *map), * id = malloc(n * sizeof *id);   // global -> compact, compact -> global
+    uint32_t * ce = malloc(3 * (size_t)ne * sizeof *ce + 1), * cb = malloc(6 * (size_t)ne * sizeof *cb + 1);
+    for (uint32_t i = 0; i < n; i++) map[i] = UINT32_MAX;
+    for (uint32_t k = 0; k < 3*ne; k++)
+        if (m->elems[k] >= n) { fprintf(stderr, "[driver] elems[%u] = %u >= nnodes = %u\n", k, m->elems[k], n);
+                                free(map); free(id); free(ce); free(cb); return 0; }
+    for (uint32_t k = 0; k < 3*ne; k++) map[m->elems[k]] = 0;                  // mark used nodes
+    for (uint32_t i = 0; i < n; i++) if (map[i] == 0) { map[i] = nc; id[nc++] = i; }
+    double * cx = malloc(2 * (size_t)nc * sizeof *cx + 1), * cu = malloc(3 * (size_t)nc * sizeof *cu + 1);
+    node_type_et * ty = malloc(nc * sizeof *ty + 1);
+    for (uint32_t k = 0; k < nc; k++) {
+        memcpy(cx + 2*k, m->nodes + 2*id[k], 2 * sizeof *cx);
+        memcpy(cu + 3*k, uvp + 3*id[k], 3 * sizeof *cu);
+        ty[k] = BULK;
+    }
+    for (uint32_t k = 0; k < 3*ne; k++) ce[k] = map[m->elems[k]];
+    for (uint32_t he = 0; he < 3*ne; he++)
+        if (m->opposite[he] < 0) { cb[2*nb] = map[he_org(m, he)]; cb[2*nb+1] = map[he_dst(m, he)]; nb++; }
+
+    for (uint32_t j = 0; j < 2*nb; j++) {
+        uint32_t v = cb[j];
+        if (ty[v] != BULK) continue;
+        neirest_edge_st e = quadtree_find_closest_edge(qt, cx[2*v], cx[2*v+1]);
+        ty[v] = e.distance < WALL_TOL * m->size_field[id[v]] ? WALL : FREE_SURFACE;
+    }
+        // A component whose boundary nodes are ALL wall has no free velocity dof: p is defined up to a constant
+    // -> singular matrix (the solver only pins p when the WHOLE mesh is closed). Release one wall node per such component.
+    uint32_t * uf = malloc(nc * sizeof *uf + 1);
+    char * has_free = calloc(nc + 1, 1);
+    int any_free = 0;
+    for (uint32_t k = 0; k < nc; k++) uf[k] = k;
+    for (uint32_t k = 0; k < 3*ne; k += 3) {
+        uf[uf_find(uf, ce[k+1])] = uf_find(uf, ce[k]);
+        uf[uf_find(uf, ce[k+2])] = uf_find(uf, ce[k]);
+    }
+    for (uint32_t k = 0; k < nc; k++) if (ty[k] == FREE_SURFACE) { has_free[uf_find(uf, k)] = 1; any_free = 1; }
+    if (any_free)
+        for (uint32_t k = 0; k < nc; k++) {
+            uint32_t r = uf_find(uf, k);
+            if (!has_free[r] && ty[k] == WALL) {
+                uint32_t sz = 0;
+                for (uint32_t j = 0; j < nc; j++) sz += uf_find(uf, j) == r;
+                ty[k] = FREE_SURFACE; has_free[r] = 1;
+                static int warned = 0;
+                if (warned++ < 5) fprintf(stderr, "[driver] all-wall component of %u nodes: one node released\n", sz);
+            }
+        }   
+    free(uf); free(has_free);
+    int ok = 1;
+    if (nc) {
+        ok = solve_navier_stokes(s, cx, nc, ce, ne, ty, cb, nb, pr, cu).success;
+        if (ok) for (uint32_t k = 0; k < nc; k++) memcpy(uvp + 3*id[k], cu + 3*k, 3 * sizeof *cu);
+    }
+    if (ok) for (uint32_t i = 0; i < n; i++)
+        if (map[i] == UINT32_MAX) { uvp[3*i] += pr->dt * pr->gravity[0]; uvp[3*i+1] += pr->dt * pr->gravity[1]; }
+    free(map); free(id); free(ce); free(cb); free(cx); free(cu); free(ty);
+    return ok;
+}
+
+// REPORT (Task 9, collisions): x += dt*u is tested against the solid edges; on a hit the node is put back on the
+// side it came from, at WALL_EPS*h from the wall (never exactly ON it: seg_seg reports t=0 for a node on a wall,
+// even if it moves away). The normal velocity is removed (inelastic contact), the tangential one is kept.
+// If the corrected path would still cross a wall (corners), the node stays where it is.
+static void advect(quadtree_st const * qt, mesh_st * m, double * uvp, double dt) {
+    for (uint32_t i = 0; i < m->nnodes; i++) {
+        double * x = m->nodes + 2*i, * u = uvp + 3*i;
+        double seg[4] = { x[0], x[1], x[0] + dt*u[0], x[1] + dt*u[1] };
+        intersection_st h = quadtree_find_intersecting_edge(qt, seg, 0, 1);
+        if (!h.intersects) { x[0] = seg[2]; x[1] = seg[3]; continue; }
+        uint32_t const * e = qt->edges + 2*h.intersection_edge_id;
+        double const * a = qt->nodes + 2*e[0], * b = qt->nodes + 2*e[1];
+        double l = hypot(b[0]-a[0], b[1]-a[1]), nx = (a[1]-b[1]) / l, ny = (b[0]-a[0]) / l;
+        if ((x[0]-a[0])*nx + (x[1]-a[1])*ny < 0) { nx = -nx; ny = -ny; }       // normal towards the start side
+        double eps = WALL_EPS * m->size_field[i];
+        double s2[4] = { x[0], x[1], x[0] + h.t*(seg[2]-x[0]) + eps*nx, x[1] + h.t*(seg[3]-x[1]) + eps*ny };
+        if (!quadtree_find_intersecting_edge(qt, s2, 0, 1).intersects) { x[0] = s2[2]; x[1] = s2[3]; }
+        double un = u[0]*nx + u[1]*ny;
+        if (un < 0) { u[0] -= un*nx; u[1] -= un*ny; }
+    }
+}
+
+// REPORT (Task 10, setup): tank [0,TANK_W]x[0,TANK_H] with no lid (same 3-wall topology as the default boundary).
+// Column [0,COL_W]x[0,COL_H] against the left wall, sampled on a square lattice of spacing h0.
+// The first row/column sits at 0.25*h0 from the walls (< WALL_TOL*h0): the layer touching a wall is
+// WALL from step 0 (no-slip, holds the hydrostatic column), and no node is exactly ON a wall (seg_seg gives t=0 there).
+#define TANK_W 4.0
+#define TANK_H 3.0
+#define COL_W  1.0
+#define COL_H  2.0
+#define DAM_H0 0.03
+
+static void dam_break(boundary_st * b, mesh_st * m, double * h0) {
+    free(b->nodes); free(b->edges);
+    b->nnodes = 4; b->nedges = 3;
+    b->nodes = malloc(8 * sizeof(double)); b->edges = malloc(6 * sizeof(uint32_t));
+    double const w[8] = { 0, TANK_H,  0, 0,  TANK_W, 0,  TANK_W, TANK_H };
+    uint32_t const e[6] = { 0, 1,  1, 2,  2, 3 };
+    memcpy(b->nodes, w, sizeof w); memcpy(b->edges, e, sizeof e);
+
+    *h0 = DAM_H0;
+    uint32_t nx = (uint32_t)(COL_W / *h0), ny = (uint32_t)(COL_H / *h0);
+    free(m->nodes);
+    m->nodes = malloc(2 * (size_t)nx * ny * sizeof(double));
+    m->nnodes = nx * ny;
+    for (uint32_t j = 0; j < ny; j++) for (uint32_t i = 0; i < nx; i++) {
+        m->nodes[2*(j*nx+i)]   = (i + 0.25) * *h0;
+        m->nodes[2*(j*nx+i)+1] = (j + 0.25) * *h0;
+    }
+}
+
+// REPORT (Task 10, snapshots): Gmsh .pos, view 1 = triangles coloured by |u|, view 2 = mesh boundary
+// (free surface + wall contact). `gmsh snap_*.pos` then Tools > Options > View > Time/Animate, or ParaView.
+static void write_pos(char const * fn, mesh_st const * m, double const * uvp) {
+    FILE * f = fopen(fn, "w"); if (!f) return;
+    fputs("View \"speed\" {\n", f);
+    for (uint32_t t = 0; t < m->nelems; t++) {
+        uint32_t const * v = tri_vertices(m, t);
+        double const * x = m->nodes;
+        fprintf(f, "ST(%.6g,%.6g,0,%.6g,%.6g,0,%.6g,%.6g,0){%.6g,%.6g,%.6g};\n",
+                x[2*v[0]], x[2*v[0]+1], x[2*v[1]], x[2*v[1]+1], x[2*v[2]], x[2*v[2]+1],
+                hypot(uvp[3*v[0]], uvp[3*v[0]+1]), hypot(uvp[3*v[1]], uvp[3*v[1]+1]), hypot(uvp[3*v[2]], uvp[3*v[2]+1]));
+    }
+    fputs("};\nView \"boundary\" {\n", f);
+    for (uint32_t he = 0; he < 3*m->nelems; he++)
+        if (m->opposite[he] < 0) {
+            double const * a = m->nodes + 2*he_org(m, he), * b = m->nodes + 2*he_dst(m, he);
+            fprintf(f, "SL(%.6g,%.6g,0,%.6g,%.6g,0){0,0};\n", a[0], a[1], b[0], b[1]);
+        }
+    fputs("};\n", f); fclose(f);
+}
+
+// REPORT (Task 10, wall check): exhaustive O(N*E) test, independent of the quadtree used by advect():
+// counts the nodes whose path xprev -> x PROPERLY crosses a solid edge (strict sign change on both segments).
+static double orient(double const * a, double const * b, double const * c) {
+    return (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0]);
+}
+static uint32_t count_crossings(quadtree_st const * qt, double const * xprev, mesh_st const * m) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < m->nnodes; i++) {
+        double const * p = xprev + 2*i, * q = m->nodes + 2*i;
+        for (uint32_t e = 0; e < qt->nedges; e++) {
+            double const * a = qt->nodes + 2*qt->edges[2*e], * b = qt->nodes + 2*qt->edges[2*e+1];
+            if (orient(p, q, a) * orient(p, q, b) < 0 && orient(a, b, p) * orient(a, b, q) < 0) { n++; break; }
+        }
+    }
+    return n;
+}
+
+
+
+//for debugging
+static double mesh_area(mesh_st const * m) {
+    double A = 0;
+    for (uint32_t t = 0; t < m->nelems; t++) {
+        uint32_t const * v = tri_vertices(m, t);
+        double const * a = m->nodes + 2*v[0], * b = m->nodes + 2*v[1], * c = m->nodes + 2*v[2];
+        A += 0.5 * fabs((b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0]));
+    }
+    return A;
+}
+
 int main(int argc, char ** argv) {
 
     double T = 5.0;  // The final time
     double dt = 0.05;  // A single time step
     double fps = 60.0; // Frame per second
-                       
+    double dt_out = 0.05;   // time between snapshots
+    int dam = 0;
+
     char const* bnd_file = NULL;
     char const* mesh_file = NULL;
 
@@ -93,6 +298,10 @@ int main(int argc, char ** argv) {
                 cur_arg += 2;
                 continue;
             }
+            if (strcmp("-o", argv[cur_arg]) == 0) { 
+                dt_out = strtod(argv[cur_arg+1], NULL); 
+                cur_arg += 2; continue; 
+            }
             if (strcmp("--initial-mesh", argv[cur_arg]) == 0) {
                 mesh_file = argv[cur_arg+1];
                 cur_arg += 2;
@@ -106,6 +315,9 @@ int main(int argc, char ** argv) {
         }
 
         // Put here the flags (i.e. options without arguments)
+        if (strcmp("--dam-break", argv[cur_arg]) == 0) { 
+            dam = 1; cur_arg++; continue; 
+        }
 
         print_usage();
         return EXIT_FAILURE;
@@ -163,44 +375,71 @@ int main(int argc, char ** argv) {
         }
     }
 
-    solver_st* solver = solver_create();
+    // Target spacing of the initial particles (matches the default disk; set it yourself if you load a mesh)
+    double h0 = 0.2 * sqrt(M_PI / 1000.0);                 // was `double const h0 = ...`
+    if (dam) dam_break(&solid_boundaries, &mesh, &h0);     // overrides the default disk and tank
+
+    double const dt_max = dt;
+    mesh.size_field = malloc(mesh.nnodes * sizeof(double));
+    for (uint32_t i = 0; i < mesh.nnodes; i++) mesh.size_field[i] = h0;
     double* uvp = calloc(3*mesh.nnodes, sizeof(double));
 
-    node_type_et * node_type = calloc(mesh.nnodes, sizeof(node_type_et)); // Type of nodes: BULK, FREE_SURFACE, WALL
-    boundary_st fluid_boundaries = {0};  // Boundary of the fluid mesh
-    fluid_boundaries.nodes = mesh.nodes;
-    fluid_boundaries.nnodes = mesh.nnodes;
+    solver_st* solver = solver_create();
+    quadtree_st* qt = quadtree_new(8, 16);                 // fixed walls: built once
+    quadtree_set_edges(qt, solid_boundaries.nodes, solid_boundaries.edges, solid_boundaries.nnodes, solid_boundaries.nedges);
+    quadtree_build(qt);                                    // or quadtree_build_hilbert(qt): same queries
 
-    for (double t = 0.0; t <= T; t += dt) {
+    double* alpha_i = NULL, t = 0.0;
+    double A_prev = 0, d_move = 0, d_remesh = 0;
+    double * xprev = NULL, t_out = 0; uint32_t ncross = 0; int nsnap = 0;
 
-        // Compute the mesh
+    for (int step = 0; t < T; step++) {
+        mesh_coarsen(&mesh, uvp, 3, COARSEN_F);            // drop nodes too close (old Steiner points go first)
+        mesh_triangulate(&mesh);
+        alpha_i = realloc(alpha_i, mesh.nnodes * sizeof(double));
+        for (uint32_t i = 0; i < mesh.nnodes; i++) alpha_i[i] = ALPHA_C * mesh.size_field[i];
+        mesh_alpha_shape(&mesh, alpha_i, 0.0, ALPHA_AVG);
         
-        // Compute the alpha-shape 
-
-        // Adapt the mesh 
-
-        // Check which nodes are close to the solid boundaries (coloring)
+        mesh_adapt(&mesh, &uvp, 3);                        // size_field and (u,v,p) interpolated on Steiner points
         
-        solver_status_st status = solve_navier_stokes(solver, mesh.nodes, mesh.nnodes, mesh.elems, mesh.nelems, node_type, fluid_boundaries.edges, fluid_boundaries.nedges, &props, uvp);
+        double A1 = mesh_area(&mesh);
+        if (step) d_remesh += A1 - A_prev;       // drift due to coarsen + alpha + Chew
+        dt = choose_dt(&mesh, uvp, props.gravity, dt_max);
+        props.dt = dt;
+        if (!fluid_solve(solver, &mesh, qt, &props, uvp)) {
+            fprintf(stderr, "solver failed at step %d (t = %g)\n", step, t);
+            break;
+        }
 
-        // Constrain the displacement to the solid boundaries
+        xprev = realloc(xprev, 2 * (size_t)mesh.nnodes * sizeof(double));
+        memcpy(xprev, mesh.nodes, 2 * (size_t)mesh.nnodes * sizeof(double));
+        advect(qt, &mesh, uvp, dt);
+        ncross += count_crossings(qt, xprev, &mesh);
 
-        // Advect the nodes
-
+        A_prev = mesh_area(&mesh);               // same connectivity, moved nodes
+        d_move += A_prev - A1;                   // drift due to solver + advection + collisions
+        t += dt;
+        if (t >= t_out) {
+            char fn[64]; snprintf(fn, sizeof fn, "snap_%04d.pos", nsnap++);
+            write_pos(fn, &mesh, uvp); t_out += dt_out;
+        }
+        if (step % 10 == 0) {
+            fprintf(stderr, "step %d t=%.4f dt=%.3g nodes=%u elems=%u\n", step, t, dt, mesh.nnodes, mesh.nelems);
+            fprintf(stderr, "  A=%.5f  d_move=%+.2e  d_remesh=%+.2e\n", A_prev, d_move, d_remesh);
+        }
         scene_add_nodes(mesh.nodes, mesh.nnodes);
         scene_add_mesh(mesh.nodes, mesh.nnodes, mesh.elems, mesh.nelems, uvp, 3, 2);
         scene_add_edges(solid_boundaries.nodes, solid_boundaries.nnodes, solid_boundaries.edges, solid_boundaries.nedges);
         display();
     }
+    fprintf(stderr, "wall crossings over the whole run: %u (%d snapshots)\n", ncross, nsnap);
+    free(xprev);
     display_wait();
-    
-    free(mesh.nodes);
-    free(mesh.elems);
-    free(node_type);
-    free(solid_boundaries.nodes);
-    free(solid_boundaries.edges);
-    free(uvp);
-    
+
+    free(mesh.nodes); free(mesh.elems); free(mesh.opposite); free(mesh.size_field);
+    free(alpha_i); free(uvp);
+    free(solid_boundaries.nodes); free(solid_boundaries.edges);
+    quadtree_destroy(qt); free(qt);                        // quadtree_destroy does not free the struct itself
     solver_destroy(solver);
     return EXIT_SUCCESS;
 }
