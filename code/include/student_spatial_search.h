@@ -103,8 +103,7 @@ typedef struct {
  *
  * @return is_internal: 0 if the node is not internal, 1 if it is
  */
-inline int qnode_is_internal(qnode_st const* qnode) { return qnode->objects != NULL; }
-
+static inline int qnode_is_internal(qnode_st const* q) { return q->children[0] != 0; }
 
 /* Return whether a quatree node is a leaf or not
  * 
@@ -114,7 +113,7 @@ inline int qnode_is_internal(qnode_st const* qnode) { return qnode->objects != N
  *
  * @return is_leaf: 0 if the node is not a leaf, 1 if it is
  */
-inline int qnode_is_leaf(qnode_st const* qnode) { return qnode->objects == NULL; }
+static inline int qnode_is_leaf    (qnode_st const* q) { return q->children[0] == 0; }
 
 // ================================ Quadtree ==================================
 
@@ -137,6 +136,7 @@ typedef struct {
     // The alternative is an infinite recursion.
     uint32_t bucket_size; // Maximum number of objects stored in the leaves
     uint32_t max_depth;   // Maximum depth of the tree
+    uint32_t qcap;    // allocated quadtree nodes
 } quadtree_st;
 
 
@@ -164,6 +164,10 @@ void quadtree_set_edges(quadtree_st * qt, double const * nodes, uint32_t const *
  * @param qt [in]: the quadtree to build
  */
 void quadtree_build(quadtree_st* qt);
+
+/* Alternative hierarchy: edges sorted along a Hilbert curve (midpoints), packed into a
+ * 4-ary bounding-box tree. Same qt, same query functions. */
+void quadtree_build_hilbert(quadtree_st* qt);
 
 typedef struct {
     uint32_t neirest_edge_id;  // Index of the neirest edge in the quadtree

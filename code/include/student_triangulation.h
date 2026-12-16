@@ -73,7 +73,8 @@ uint32_t tri_add (mesh_st * m, uint32_t a, uint32_t b, uint32_t c); // returns s
 void     tri_remove(mesh_st * m, uint32_t t);                        // frees slot, does NOT touch neighbours
 int32_t  he_find  (mesh_st const * m, uint32_t t, uint32_t a, uint32_t b); // half-edge a->b of t, or -1
 uint32_t he_compact(mesh_st * m, uint8_t const * to_delete);         // squeeze out dead/deleted slots
-
+// Hilbert insertion order of n points (interleaved xy): malloc'd, order[k] = index of the k-th point. Caller frees.
+uint32_t * hilbert_order(double const * nodes, uint32_t n);
 
 // ============================= Functions ============================
 

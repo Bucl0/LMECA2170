@@ -137,11 +137,20 @@ if(BUILD_TESTING)
         src/predicates.c
     )
 
+    # The spatial-search test compiles the implementations it exercises.
+    add_executable(test_spatial_search
+        tests/test_spatial_search.c
+        src/student_spatial_search.c
+        src/student_triangulation.c
+        src/predicates.c
+    )
+
     foreach(test_target IN ITEMS
             test_triangulation_san
             test_triangulation_fast
             test_triangulation_unsorted
-            test_alpha)
+            test_alpha
+            test_spatial_search)
         target_include_directories(${test_target} PRIVATE src include)
         if(UNIX)
             target_link_libraries(${test_target} PRIVATE m)
@@ -164,6 +173,7 @@ if(BUILD_TESTING)
     add_test(NAME triangulation_fast COMMAND test_triangulation_fast)
     add_test(NAME triangulation_unsorted COMMAND test_triangulation_unsorted)
     add_test(NAME alpha COMMAND test_alpha)
+    add_test(NAME spatial_search COMMAND test_spatial_search)
 endif()
 
 # Look for a CMakeLists.txt in ./exec/

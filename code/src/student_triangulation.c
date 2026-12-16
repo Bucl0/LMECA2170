@@ -97,7 +97,7 @@ static int cmp_u64(const void * a, const void * b) {
 }
 
 // Returns a malloc'd permutation: order[k] = index of the k-th point to insert.
-static uint32_t * hilbert_order(double const * nodes, uint32_t n) {
+uint32_t * hilbert_order(double const * nodes, uint32_t n) {
     #ifdef UNSORTED_INSERTION   // REPORT (Task 2): build with -DUNSORTED_INSERTION to measure the unsorted walk cost
         uint32_t * id = malloc((size_t)n * sizeof(uint32_t));
         for (uint32_t i = 0; i < n; i++) id[i] = i;
