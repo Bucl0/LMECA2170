@@ -252,7 +252,12 @@ int main(int argc, char** argv) {
         if (!display_continue) {
             break;
         }
+        int n_prev = mesh.nnodes;   // debug
         advect_node_rk4(mesh.nodes, mesh.nnodes, dt, t, T);     // mesh.nodes is the live pointer (mesh_adapt reallocates it)
+        mesh_coarsen(&mesh, NULL, 0, 0.4);   // 0.4 < 0.5: keeps the midpoints created by a split of an edge just above h
+        n = mesh.nnodes;
+        fprintf(stderr, "nodes before/after coarsening: %u %u\n", n_prev, n); //for debugging
+
 
         timespec_get(&t1, TIME_UTC);
         double const ft = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec)*1e-9;
