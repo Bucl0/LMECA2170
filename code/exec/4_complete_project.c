@@ -75,7 +75,9 @@ boundary_st read_boundary_from_file(char const* fname) {
 #define WALL_TOL  0.5    // fluid-boundary node is WALL if dist to a solid edge < WALL_TOL*h_i
 #define WALL_EPS  1e-3   // clearance left to the wall after a collision: WALL_EPS*h_i
 #define DT_FLOOR  1e-2   // dt >= DT_FLOOR*dt_max (slivers can make hmin collapse)
-
+#define H_MIN_F   0.5    // h at the boundary      = H_MIN_F * h0
+#define H_MAX_F   2.0    // h far from the boundary = H_MAX_F * h0
+#define GRAD      0.25   // growth of h per unit distance (<1 => smooth grading)
 
 static uint32_t uf_find(uint32_t * p, uint32_t x) { while (p[x] != x) { p[x] = p[p[x]]; x = p[x]; } return x; }
 // REPORT (Task 9, time step): dt solves (Umax + |g| dt) dt = BETA*hmin, i.e. the CFL guideline applied to the
@@ -333,6 +335,44 @@ static double mesh_area(mesh_st const * m) {
     }
     return A;
 }
+// REPORT (size field): target h_i = h_min + (h_max-h_min)*tanh(GRAD*d_i/(h_max-h_min)), d_i = distance to the
+// boundary of the current fluid mesh. C-infinity, slope GRAD at the boundary, saturates at h_max.
+// Relaxed in time: h <- (1-W) h_old + W h_target (h_old is carried by coarsen/adapt), so the alpha-shape
+// jitter of the boundary does not make the field jump from one step to the next.
+#define SIZE_RELAX 0.3    // W in (0,1]; 1 = no memory
+
+static void update_size_field(mesh_st * m, double h0, int first) {
+    uint32_t nb = 0;
+    uint32_t * be = malloc(6 * (size_t)m->nelems * sizeof *be + 1);
+    for (uint32_t he = 0; he < 3*m->nelems; he++)
+        if (m->opposite[he] < 0) { be[2*nb] = he_org(m, he); be[2*nb+1] = he_dst(m, he); nb++; }
+    if (nb == 0) { free(be); return; }
+    quadtree_st * bq = quadtree_new(8, 16);
+    quadtree_set_edges(bq, m->nodes, be, m->nnodes, nb);
+    quadtree_build(bq);
+    double const hmin = H_MIN_F * h0, hmax = H_MAX_F * h0, w = first ? 1.0 : SIZE_RELAX;
+    for (uint32_t i = 0; i < m->nnodes; i++) {
+        double d = quadtree_find_closest_edge(bq, m->nodes[2*i], m->nodes[2*i+1]).distance;
+        double target = hmin + (hmax - hmin) * tanh(GRAD * d / (hmax - hmin));
+        m->size_field[i] = (1.0 - w) * m->size_field[i] + w * target;
+    }
+    quadtree_destroy(bq); free(bq);
+    free(be);
+}
+
+// Optional: enforce |grad h| <= g on the mesh edges (Gauss-Seidel passes). Useful once several criteria are combined.
+static void limit_gradient(mesh_st * m, double g) {
+    for (int pass = 0; pass < 5; pass++) {
+        int changed = 0;
+        for (uint32_t he = 0; he < 3*m->nelems; he++) {
+            uint32_t a = he_org(m, he), b = he_dst(m, he);
+            double d = hypot(m->nodes[2*a] - m->nodes[2*b], m->nodes[2*a+1] - m->nodes[2*b+1]);
+            if (m->size_field[a] > m->size_field[b] + g*d) { m->size_field[a] = m->size_field[b] + g*d; changed = 1; }
+            if (m->size_field[b] > m->size_field[a] + g*d) { m->size_field[b] = m->size_field[a] + g*d; changed = 1; }
+        }
+        if (!changed) break;
+    }
+}
 
 int main(int argc, char ** argv) {
 
@@ -471,7 +511,8 @@ int main(int argc, char ** argv) {
         alpha_i = realloc(alpha_i, mesh.nnodes * sizeof(double));
         for (uint32_t i = 0; i < mesh.nnodes; i++) alpha_i[i] = ALPHA_C * mesh.size_field[i];
         mesh_alpha_shape(&mesh, alpha_i, 0.0, ALPHA_AVG);
-        
+        update_size_field(&mesh, h0, step == 0);           // <-- was update_size_field(&mesh, h0)
+        // limit_gradient(&mesh, GRAD);                    // <-- enable when you add a second criterion
         mesh_adapt(&mesh, &uvp, 3);                        // size_field and (u,v,p) interpolated on Steiner points
         
         double A1 = mesh_area(&mesh);
