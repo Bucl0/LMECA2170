@@ -16,16 +16,17 @@
  * To make it easier for you to test things you can add different command line options. 
  */
 
-void print_usage(void) {
+void print_usage(char const * program) {
     printf(
-            "USAGE: ./exec/complete_project [--help] -T <final time> -dt <time step> -f <max fps> --initial-mesh <file> --initial-boundary <file>\n"
+            "USAGE: %s [--help] -T <final time> -dt <time step> -f <max fps> --initial-mesh <file> --initial-boundary <file>\n"
             "\t -T  FLOAT  The total time (higher = more winding)\n"
             "\t -dt FLOAT  The time steps\n"
             "\t -f  FLOAT  The maximum frames per second\n"
             "\t --initial-mesh      STRING  A file containing a mesh\n"
             "\t --initial-boundary  STRING  A file containing the solid boundaries\n"
             "\t --dam-break         FLAG    Dam-break demo\n"
-            "\t --terrain           INT     Floor of the dam-break tank: 0 flat, 1 bump, 2 cascade, 3 hills + basin\n"    );
+            "\t --terrain           INT     Floor of the dam-break tank: 0 flat, 1 bump, 2 cascade, 3 hills + basin\n",
+            program);
 }
 
 
@@ -392,6 +393,11 @@ int main(int argc, char ** argv) {
     int cur_arg = 1;
     while (cur_arg < argc) {
 
+        if (strcmp("--help", argv[cur_arg]) == 0) {
+            print_usage(argv[0]);
+            return EXIT_SUCCESS;
+        }
+
         // There is a value to read 
         if (cur_arg + 1 < argc) {
             if (strcmp("-T", argv[cur_arg]) == 0) {
@@ -437,7 +443,7 @@ int main(int argc, char ** argv) {
             dam = 1; cur_arg++; continue; 
         }
 
-        print_usage();
+        print_usage(argv[0]);
         return EXIT_FAILURE;
     }
 

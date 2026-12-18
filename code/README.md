@@ -4,17 +4,6 @@ Starter code for the numerical geometry project.
 
 
 --- 
-# Temporary : how to run tests
-Triangulation : 
-'''sh
-gcc -O2 -w -c src/predicates.c -o predicates.o
-gcc -g -O1 -fsanitize=address,undefined -Wall -Wextra -Isrc -Iinclude tests/test_triangulation.c predicates.o -lm -o test_san && ./test_san
-gcc -O2 -Isrc -Iinclude tests/test_triangulation.c predicates.o -lm -o test_fast && ./test_fast
-gcc -O2 -DUNSORTED_INSERTION -Isrc -Iinclude tests/test_triangulation.c predicates.o -lm -o test_unsorted && ./test_unsorted
-'''
-
-
-
 # Disclaimers
 
 > [!IMPORTANT] 
@@ -59,16 +48,33 @@ gcc -O2 -DUNSORTED_INSERTION -Isrc -Iinclude tests/test_triangulation.c predicat
 
 ## What you'll need to build
 
-To compile this project, you'll need: 
+The base C build needs CMake, a C compiler, OpenGL development files, and GLFW.
+CMake downloads and builds GLFW if it is not already installed. PETSc is only
+needed for the fluid solver and dam-break simulation. Python is only needed for
+the scripts and plots; Gmsh is optional for viewing simulation snapshots.
 
-- CMake: this is the tool used to compile C across platform, you should have already used it in previous courses. https://cmake.org/download/
-- A C compiler: GCC/Clang/MSVC, ... 
-- OpenGL: For the built-in visualization. Should already be included in your drivers.
-- glfw: For the built-in visualization. The compilation should download and compile it from source if it is not installed on your system. If that does not work, try installing it yourself: https://www.glfw.org/download
+| Use | Required tools and libraries |
+| --- | --- |
+| Build and run C programs | CMake 3.16+, a C11 compiler (GCC or Clang), OpenGL, GLFW 3.3+ |
+| Fluid solver and dam-break | PETSc (installed locally with `./code/install_petsc.sh`) |
+| Python solver check and terrain plots | Python 3, NumPy, Matplotlib |
+| Benchmark comparison plot | Python 3, pandas, Matplotlib |
+| Open `.pos` snapshots interactively | Gmsh (optional) |
+
+For all Python experiments and plots, install NumPy, Matplotlib, and pandas.
+For example, in a virtual environment:
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
 
 Some platform specific guidelines: 
 
-- **Linux**: install `cmake`, `libglfw3-dev` and `libgl1-mesa-dev` on Debian/Ubuntu.
+- **Linux**: on Debian/Ubuntu, install the C build tools and graphics headers:
+  `sudo apt install build-essential cmake curl pkg-config libglfw3-dev libgl1-mesa-dev`.
+  Install `python3` and `python3-venv` too if they are not already present.
 - **macOS**: install the Xcode command line tools (`xcode-select --install`)
   and CMake (`brew install cmake glfw`).
 - **Windows**: work in **WSL2**, a Linux inside Windows (the fluid solver
@@ -84,27 +90,127 @@ Some platform specific guidelines:
      Windows desktop. VS Code with its "WSL" extension edits the code inside
      WSL as if it were local.
 
-Once you have everything, run the following commands to compile the code:
+From the repository root, configure and compile the code with:
 
 ```sh
-mkdir build
-cd build
-cmake ..
-cmake --build .
+cmake -S code -B code/build
+cmake --build code/build -j
 ```
 
-If everything works as intended, you should end up with the following executables: 
+To run the C tests:
+
+```sh
+ctest --test-dir code/build --output-on-failure
+```
+
+The executables are created in `code/build/exec/`:
 
 ```text
-build/exec/0_example_viewer             # Small demo of the built-in viewer
-build/exec/1_triangulation              # Helps you see/debug your triangulation
-build/exec/2_ashape_adaptation          # Helps you see/debug your triangulation-alpha shape-adaptation
-build/exec/3_1_distance_queries         # Helps you see/debug your distance queries
-build/exec/3_2_intersection_queries     # Helps you see/debug your intersection queries
+0_example_viewer
+1_triangulation
+2_ashape_adaptation
+3_1_distance_queries
+3_2_intersection_queries
+4_complete_project
+alpha_shape
+bench_triangulation
+search_benchmark
+task2_walk_cost
+task_7
 ```
 
-If you don't see those files, ask your best friend for help! Else you can run 
-each of them to see what you can do with them.
+For example, run a viewer from the repository root with:
+
+```sh
+./code/build/exec/1_triangulation
+```
+
+The full project executable prints its options with:
+
+```sh
+./code/build/exec/4_complete_project --help
+```
+
+See [Dam-break simulation](#dam-break-simulation) below for a single run and
+the command to run all four terrain cases.
+
+## Running the experiments
+
+Run these commands from the repository root unless a command explicitly uses
+`cd`. The first five executables are interactive geometry/viewer demos:
+
+```sh
+./code/build/exec/0_example_viewer
+./code/build/exec/1_triangulation
+./code/build/exec/2_ashape_adaptation
+./code/build/exec/3_1_distance_queries
+./code/build/exec/3_2_intersection_queries
+```
+
+### Dam-break simulation
+
+The dam-break run needs PETSc. If CMake says `PETSc not found`, follow the
+installation steps below, then reconfigure and rebuild. The run uses a 6 by 3
+tank, a 1 by 2 initial water column, and initial particle spacing `h0 = 0.1`.
+Choose the floor with `--terrain`: `0` is flat, `1` has a bump, `2` is a set of
+steps, and `3` has two hills with a basin between them. For example:
+
+```sh
+mkdir -p results/terrain_0
+cd results/terrain_0
+../../code/build/exec/4_complete_project --dam-break --terrain 0 -T 1 -dt 0.1 -o 1.0
+```
+
+Here `-T` is the requested simulation end time, `-dt` is the maximum time
+step (the solver may choose smaller steps), and `-o` is the interval between
+saved snapshots. The program writes Gmsh `.pos` files to `snaps/`; open one
+with `gmsh snaps/snap_0000.pos` or another snapshot to inspect the mesh and
+speed field. To run all four terrain cases and make the initial/final
+comparison plot, return to the repository root and run `./run_terrains.sh`.
+That script replaces the existing `results/terrain_0/` through
+`results/terrain_3/` directories, saves each run's console log as `run.log`,
+and writes `results/terrains_t0_t1.pdf`. The plot requires Python NumPy and
+Matplotlib.
+
+For a one-step check of the fluid solver and its Python bindings, run
+`python3 code/python/test.py` from the repository root after building with
+PETSc. It also plots pressure, so it needs NumPy and Matplotlib.
+
+### Benchmarks and generated meshes
+
+The walk-cost and spatial-query benchmarks together produce the input files
+for the combined plot:
+
+```sh
+./code/build/exec/task2_walk_cost results
+./code/build/exec/search_benchmark > results/task8.csv
+python3 code/python/plot_task2.py
+```
+
+The combined plot needs Python pandas and Matplotlib.
+
+The walk-cost benchmark includes an unsorted run at one million points and can
+take a long time. For triangulation scaling, pass the desired largest power of
+ten (`5` is a smaller first run; the default `8` reaches 100 million points):
+
+```sh
+python3 code/python/bench_triangulation.py code/build/exec/bench_triangulation 5
+```
+
+To generate alpha-shape examples or compare refinement order, run each program
+from a dedicated output directory so its generated files stay together:
+
+```sh
+mkdir -p results/alpha_shape results/refinement
+(cd results/alpha_shape && ../../code/build/exec/alpha_shape)
+(cd results/refinement && ../../code/build/exec/task_7 - 0.1 letterC)
+```
+
+`alpha_shape` writes triangle coordinates for four point clouds and four alpha
+values. `task_7` writes before/after triangle data and a CSV of mesh statistics.
+The matching Python plotting scripts currently use a machine-specific absolute
+input path, so their plots need that path adjusted before they can be run on a
+different computer.
 
 ## The fluid solver and PETSc
 
@@ -115,9 +221,9 @@ of the solver of [MigFlow](https://git.immc.ucl.ac.be/fluidparticles/migflow)
 directory:
 
 ```sh
-./install_petsc.sh    # ~2 to 15 minutes, needs a C compiler, make, python3 and curl
-cd build
-cmake ..              # should now print "PETSc found: the fluid solver is enabled"
+./code/install_petsc.sh    # ~2 to 15 minutes, needs a C compiler, make, python3 and curl
+cmake -S code -B code/build  # should now print "PETSc found: the fluid solver is enabled"
+cmake --build code/build -j
 ```
 
 The script builds PETSc in `./external/petsc` and installs nothing anywhere

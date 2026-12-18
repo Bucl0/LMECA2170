@@ -9,3 +9,5 @@ during the fall semester of 2026.
 ├── statement     // Contains the latex files and images necessary to compile the statement's PDF
 └── README.md
 ```
+
+The true readme.md is in code/

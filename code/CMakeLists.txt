@@ -145,12 +145,20 @@ if(BUILD_TESTING)
         src/predicates.c
     )
 
+    # White-box adaptation/refinement tests include student_triangulation.c
+    # directly to exercise its internal helpers; compile predicates separately.
+    add_executable(test_refine
+        tests/test_refine.c
+        src/predicates.c
+    )
+
     foreach(test_target IN ITEMS
             test_triangulation_san
             test_triangulation_fast
             test_triangulation_unsorted
             test_alpha
-            test_spatial_search)
+            test_spatial_search
+            test_refine)
         target_include_directories(${test_target} PRIVATE src include)
         if(UNIX)
             target_link_libraries(${test_target} PRIVATE m)
@@ -174,6 +182,7 @@ if(BUILD_TESTING)
     add_test(NAME triangulation_unsorted COMMAND test_triangulation_unsorted)
     add_test(NAME alpha COMMAND test_alpha)
     add_test(NAME spatial_search COMMAND test_spatial_search)
+    add_test(NAME refine COMMAND test_refine)
 endif()
 
 # Look for a CMakeLists.txt in ./exec/
