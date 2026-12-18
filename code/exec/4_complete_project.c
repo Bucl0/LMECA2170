@@ -104,14 +104,14 @@ static double choose_dt(mesh_st const * m, double const * uvp, double const * g,
 // nodes used by a triangle. Nodes in no triangle (droplets, duplicates) are kept as ballistic particles (u += g dt).
 // Fields (u,v,p) and sizes travel with the node ids; Steiner points get them from mesh_adapt (barycentric blend).
 static int fluid_solve(solver_st * s, mesh_st const * m, quadtree_st const * qt,
-                       physical_props_st const * pr, double * uvp) {
+                       physical_props_st const * pr, double * uvp, node_type_et * gty) {
     uint32_t n = m->nnodes, ne = m->nelems, nc = 0, nb = 0;
     uint32_t * map = malloc(n * sizeof *map), * id = malloc(n * sizeof *id);   // global -> compact, compact -> global
     uint32_t * ce = malloc(3 * (size_t)ne * sizeof *ce + 1), * cb = malloc(6 * (size_t)ne * sizeof *cb + 1);
     for (uint32_t i = 0; i < n; i++) map[i] = UINT32_MAX;
     for (uint32_t k = 0; k < 3*ne; k++)
         if (m->elems[k] >= n) { fprintf(stderr, "[driver] elems[%u] = %u >= nnodes = %u\n", k, m->elems[k], n);
-                                free(map); free(id); free(ce); free(cb); return 0; }
+            free(map); free(id); free(ce); free(cb); return 0; }
     for (uint32_t k = 0; k < 3*ne; k++) map[m->elems[k]] = 0;                  // mark used nodes
     for (uint32_t i = 0; i < n; i++) if (map[i] == 0) { map[i] = nc; id[nc++] = i; }
     double * cx = malloc(2 * (size_t)nc * sizeof *cx + 1), * cu = malloc(3 * (size_t)nc * sizeof *cu + 1);
@@ -161,6 +161,9 @@ static int fluid_solve(solver_st * s, mesh_st const * m, quadtree_st const * qt,
     }
     if (ok) for (uint32_t i = 0; i < n; i++)
         if (map[i] == UINT32_MAX) { uvp[3*i] += pr->dt * pr->gravity[0]; uvp[3*i+1] += pr->dt * pr->gravity[1]; }
+        
+    for (uint32_t i = 0; i < n; i++) gty[i] = BULK;
+    for (uint32_t k = 0; k < nc; k++) gty[id[k]] = ty[k];     // exported for advect()
     free(map); free(id); free(ce); free(cb); free(cx); free(cu); free(ty);
     return ok;
 }
@@ -169,9 +172,16 @@ static int fluid_solve(solver_st * s, mesh_st const * m, quadtree_st const * qt,
 // side it came from, at WALL_EPS*h from the wall (never exactly ON it: seg_seg reports t=0 for a node on a wall,
 // even if it moves away). The normal velocity is removed (inelastic contact), the tangential one is kept.
 // If the corrected path would still cross a wall (corners), the node stays where it is.
-static void advect(quadtree_st const * qt, mesh_st * m, double * uvp, double dt) {
+static void advect(quadtree_st const * qt, mesh_st * m, double * uvp, double dt, node_type_et * gty) {
     for (uint32_t i = 0; i < m->nnodes; i++) {
         double * x = m->nodes + 2*i, * u = uvp + 3*i;
+        if (gty[i] == WALL) {                                   // contact layer: snap to WALL_EPS*h from the wall
+            neirest_edge_st e = quadtree_find_closest_edge(qt, x[0], x[1]);
+            double nx = x[0] - e.p[0], ny = x[1] - e.p[1], l = hypot(nx, ny);
+            if (l > 0) { double s = WALL_EPS * m->size_field[i] / l; x[0] = e.p[0] + nx*s; x[1] = e.p[1] + ny*s; }
+            u[0] = u[1] = 0;                                    // the solver already imposed u = v = 0
+            continue;
+        }
         double seg[4] = { x[0], x[1], x[0] + dt*u[0], x[1] + dt*u[1] };
         intersection_st h = quadtree_find_intersecting_edge(qt, seg, 0, 1);
         if (!h.intersects) { x[0] = seg[2]; x[1] = seg[3]; continue; }
@@ -392,7 +402,7 @@ int main(int argc, char ** argv) {
     double* alpha_i = NULL, t = 0.0;
     double A_prev = 0, d_move = 0, d_remesh = 0;
     double * xprev = NULL, t_out = 0; uint32_t ncross = 0; int nsnap = 0;
-
+    node_type_et * gty = NULL;
     for (int step = 0; t < T; step++) {
         mesh_coarsen(&mesh, uvp, 3, COARSEN_F);            // drop nodes too close (old Steiner points go first)
         mesh_triangulate(&mesh);
@@ -406,14 +416,15 @@ int main(int argc, char ** argv) {
         if (step) d_remesh += A1 - A_prev;       // drift due to coarsen + alpha + Chew
         dt = choose_dt(&mesh, uvp, props.gravity, dt_max);
         props.dt = dt;
-        if (!fluid_solve(solver, &mesh, qt, &props, uvp)) {
+        gty = realloc(gty, mesh.nnodes * sizeof *gty);
+        if (!fluid_solve(solver, &mesh, qt, &props, uvp, gty)) {
             fprintf(stderr, "solver failed at step %d (t = %g)\n", step, t);
             break;
         }
 
         xprev = realloc(xprev, 2 * (size_t)mesh.nnodes * sizeof(double));
         memcpy(xprev, mesh.nodes, 2 * (size_t)mesh.nnodes * sizeof(double));
-        advect(qt, &mesh, uvp, dt);
+        advect(qt, &mesh, uvp, dt, gty);
         ncross += count_crossings(qt, xprev, &mesh);
 
         A_prev = mesh_area(&mesh);               // same connectivity, moved nodes
@@ -435,7 +446,7 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "wall crossings over the whole run: %u (%d snapshots)\n", ncross, nsnap);
     free(xprev);
     display_wait();
-
+    free(gty);
     free(mesh.nodes); free(mesh.elems); free(mesh.opposite); free(mesh.size_field);
     free(alpha_i); free(uvp);
     free(solid_boundaries.nodes); free(solid_boundaries.edges);

@@ -76,6 +76,9 @@ uint32_t he_compact(mesh_st * m, uint8_t const * to_delete);         // squeeze 
 // Hilbert insertion order of n points (interleaved xy): malloc'd, order[k] = index of the k-th point. Caller frees.
 uint32_t * hilbert_order(double const * nodes, uint32_t n);
 
+extern int g_unsorted_insertion;   // benchmark switch: 1 = identity insertion order
+uint64_t mesh_walk_steps(void);    // triangles crossed by all walks since the last reset
+void     mesh_walk_reset(void);
 // ============================= Functions ============================
 
 /* Triangulate the nodes of an existing triangulation. Tries to reuse memory if it exists.
