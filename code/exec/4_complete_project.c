@@ -4,9 +4,12 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/stat.h>   // mkdir (POSIX; on Windows use <direct.h> and _mkdir)
+
 #include "project_solver.h"
 #include "student_triangulation.h"
 #include "project_display.h"
+
 
 /* This is a very simple skeleton for your final project. 
  *
@@ -27,43 +30,41 @@ void print_usage(void) {
 
 
 
+// Format: "nnodes nelems", then nnodes lines "x y", then nelems lines "a b c" (ignored: the loop re-triangulates).
 mesh_st read_mesh_from_file(char const* fname) {
-    // Read an initial mesh if you want.
-    // This will allow you to generate a bunch of initial meshes and not recompile 
-    // every time you want to change.
-    //
-    // Example of simple format: 
-    //
-    // number_of_nodes number_of_elems 
-    // number_of_nodes lines each with the x y coordinates of a node
-    // number_of_elems lines each with the a b c indices of the elements
-    //
-    // E.g: 
-    // 3 1
-    // 0 0
-    // 1 0
-    // 1 1
-    // 0 1 2
-    return (mesh_st) {0};
+    mesh_st m = {0};
+    FILE * f = fopen(fname, "r");
+    if (!f) { fprintf(stderr, "[driver] cannot open mesh file %s\n", fname); return m; }
+    uint32_t nn, ne;
+    if (fscanf(f, "%u %u", &nn, &ne) != 2 || nn == 0) { fprintf(stderr, "[driver] bad header in %s\n", fname); fclose(f); return m; }
+    double * x = malloc(2 * (size_t)nn * sizeof *x);
+    for (uint32_t i = 0; i < nn; i++)
+        if (fscanf(f, "%lf %lf", x + 2*i, x + 2*i + 1) != 2) {
+            fprintf(stderr, "[driver] %s: node %u unreadable\n", fname, i); free(x); fclose(f); return m;
+        }
+    fclose(f);                                              // triangles (if any) are not read
+    m.nodes = x; m.nnodes = nn;
+    return m;
 }
 
+// Format: "nnodes nedges", then nnodes lines "x y", then nedges lines "a b" (0-based node indices).
 boundary_st read_boundary_from_file(char const* fname) {
-    // Read a solid boundary if you want.
-    // This will allow you to generate a bunch of solid boundaries and not recompile 
-    // every time you want to change.
-    //
-    // Example of simple format: 
-    //
-    // number_of_nodes number_of_edges 
-    // number_of_nodes lines each with the x y coordinates of a node
-    // number_of_edges lines each with the a b indices of the elements
-    //
-    // E.g: 
-    // 2 1
-    // 0 0
-    // 1 0
-    // 0 1
-    return (boundary_st) {0};
+    boundary_st b = {0};
+    FILE * f = fopen(fname, "r");
+    if (!f) { fprintf(stderr, "[driver] cannot open boundary file %s\n", fname); return b; }
+    uint32_t nn, ne;
+    if (fscanf(f, "%u %u", &nn, &ne) != 2 || nn == 0 || ne == 0) { fprintf(stderr, "[driver] bad header in %s\n", fname); fclose(f); return b; }
+    double * x = malloc(2 * (size_t)nn * sizeof *x);
+    uint32_t * e = malloc(2 * (size_t)ne * sizeof *e);
+    int ok = 1;
+    for (uint32_t i = 0; ok && i < nn; i++) ok = fscanf(f, "%lf %lf", x + 2*i, x + 2*i + 1) == 2;
+    for (uint32_t i = 0; ok && i < ne; i++) {
+        ok = fscanf(f, "%u %u", e + 2*i, e + 2*i + 1) == 2 && e[2*i] < nn && e[2*i+1] < nn;
+    }
+    fclose(f);
+    if (!ok) { fprintf(stderr, "[driver] %s: invalid content\n", fname); free(x); free(e); return b; }
+    b.nodes = x; b.edges = e; b.nnodes = nn; b.nedges = ne;
+    return b;
 }
 
 #include <float.h>
@@ -288,7 +289,8 @@ static void dam_break(boundary_st * b, mesh_st * m, double * h0, int terrain) {
 // REPORT (Task 10, snapshots): Gmsh .pos, view 1 = triangles coloured by |u|, view 2 = mesh boundary
 // (free surface + wall contact). `gmsh snap_*.pos` then Tools > Options > View > Time/Animate, or ParaView.
 static void write_pos(char const * fn, mesh_st const * m, double const * uvp) {
-    FILE * f = fopen(fn, "w"); if (!f) return;
+    FILE * f = fopen(fn, "w");
+    if (!f) { static int warned = 0; if (!warned++) fprintf(stderr, "[driver] cannot write %s\n", fn); return; }
     fputs("View \"speed\" {\n", f);
     for (uint32_t t = 0; t < m->nelems; t++) {
         uint32_t const * v = tri_vertices(m, t);
@@ -382,6 +384,7 @@ int main(int argc, char ** argv) {
     double dt_out = 0.05;   // time between snapshots
     int dam = 0;
     int terrain = 0;
+    double h0_arg = 0.0;
 
     char const* bnd_file = NULL;
     char const* mesh_file = NULL;
@@ -424,6 +427,9 @@ int main(int argc, char ** argv) {
                 cur_arg += 2;
                 continue;
             }
+            if (strcmp("--h0", argv[cur_arg]) == 0) { 
+                h0_arg = strtod(argv[cur_arg+1], NULL); 
+                cur_arg += 2; continue; }
         }
 
         // Put here the flags (i.e. options without arguments)
@@ -448,6 +454,7 @@ int main(int argc, char ** argv) {
 
     if (bnd_file) {
         solid_boundaries = read_boundary_from_file(bnd_file);
+        if (!solid_boundaries.nodes) return EXIT_FAILURE;
     } else {
         // Default boundary is a rectangle without the top edge
         //      (-1, 1)                  (1, 1)
@@ -471,6 +478,7 @@ int main(int argc, char ** argv) {
 
     if (mesh_file) {
         mesh = read_mesh_from_file(mesh_file);
+        if (!mesh.nodes) return EXIT_FAILURE;
     } else {
         // Default mesh is a disk centered at (0, 0.5)
         uint32_t const default_n = 1000;
@@ -488,9 +496,11 @@ int main(int argc, char ** argv) {
     }
 
     // Target spacing of the initial particles (matches the default disk; set it yourself if you load a mesh)
-    double h0 = 0.2 * sqrt(M_PI / 1000.0);                 // was `double const h0 = ...`
-    if (dam) dam_break(&solid_boundaries, &mesh, &h0, terrain);
-
+  
+    double h0 = 0.2 * sqrt(M_PI / 1000.0);                 // default disk
+    if (h0_arg > 0) h0 = h0_arg;
+    else if (mesh_file) fprintf(stderr, "[driver] WARNING: --initial-mesh without --h0, using the default disk spacing %g\n", h0);
+    if (dam) dam_break(&solid_boundaries, &mesh, &h0, terrain);   // was: dam_break(&solid_boundaries, &mesh, &h0)
     double const dt_max = dt;
     mesh.size_field = malloc(mesh.nnodes * sizeof(double));
     for (uint32_t i = 0; i < mesh.nnodes; i++) mesh.size_field[i] = h0;
@@ -505,15 +515,22 @@ int main(int argc, char ** argv) {
     double A_prev = 0, d_move = 0, d_remesh = 0;
     double * xprev = NULL, t_out = 0; uint32_t ncross = 0; int nsnap = 0;
     node_type_et * gty = NULL;
+    mkdir("snaps", 0755);                                  // ok if it already exists
     for (int step = 0; t < T; step++) {
-        mesh_coarsen(&mesh, uvp, 3, COARSEN_F);            // drop nodes too close (old Steiner points go first)
+        if (t >= t_out) {
+            char fn[64]; snprintf(fn, sizeof fn, "snaps/snap_%04d.pos", nsnap++);   // no leading "/"
+            write_pos(fn, &mesh, uvp); t_out += dt_out;
+        }
+        mesh_coarsen(&mesh, uvp, 3, COARSEN_F);
         mesh_triangulate(&mesh);
+        if (step < 5) fprintf(stderr, "[dbg %d] triangulate: nodes=%u elems=%u\n", step, mesh.nnodes, mesh.nelems);   // <-- NEW
         alpha_i = realloc(alpha_i, mesh.nnodes * sizeof(double));
         for (uint32_t i = 0; i < mesh.nnodes; i++) alpha_i[i] = ALPHA_C * mesh.size_field[i];
         mesh_alpha_shape(&mesh, alpha_i, 0.0, ALPHA_AVG);
-        update_size_field(&mesh, h0, step == 0);           // <-- was update_size_field(&mesh, h0)
-        // limit_gradient(&mesh, GRAD);                    // <-- enable when you add a second criterion
-        mesh_adapt(&mesh, &uvp, 3);                        // size_field and (u,v,p) interpolated on Steiner points
+        if (step < 5) fprintf(stderr, "[dbg %d] alpha:       nodes=%u elems=%u\n", step, mesh.nnodes, mesh.nelems);   // <-- NEW
+        update_size_field(&mesh, h0, step == 0);
+        mesh_adapt(&mesh, &uvp, 3);
+        if (step < 5) fprintf(stderr, "[dbg %d] adapt:       nodes=%u elems=%u\n", step, mesh.nnodes, mesh.nelems);   // <-- NEW
         
         double A1 = mesh_area(&mesh);
         if (step) d_remesh += A1 - A_prev;       // drift due to coarsen + alpha + Chew
@@ -534,7 +551,7 @@ int main(int argc, char ** argv) {
         d_move += A_prev - A1;                   // drift due to solver + advection + collisions
         t += dt;
         if (t >= t_out) {
-            char fn[64]; snprintf(fn, sizeof fn, "/snaps/snap_%04d.pos", nsnap++);
+            char fn[64]; snprintf(fn, sizeof fn, "snaps/snap_%04d.pos", nsnap++);   // was "/snaps/..."
             write_pos(fn, &mesh, uvp); t_out += dt_out;
         }
         if (step % 10 == 0) {
