@@ -420,7 +420,7 @@ int main(int argc, char ** argv) {
         d_move += A_prev - A1;                   // drift due to solver + advection + collisions
         t += dt;
         if (t >= t_out) {
-            char fn[64]; snprintf(fn, sizeof fn, "snap_%04d.pos", nsnap++);
+            char fn[64]; snprintf(fn, sizeof fn, "/snaps/snap_%04d.pos", nsnap++);
             write_pos(fn, &mesh, uvp); t_out += dt_out;
         }
         if (step % 10 == 0) {
