@@ -30,7 +30,8 @@ int main(int argc, char ** argv) {
 
     srand(1);
     fprintf(f, "n,steps_hilbert,steps_unsorted,time_hilbert,time_unsorted\n");
-    for (uint32_t n = 1000; n <= 1000000; n *= 4) {
+    // Warning 10 000 000 takes very long for unsorted (but is quite fast for hilbert)
+    for (uint32_t n = 100; n <= 1000000; n *= 10) {
         double * p = malloc(2 * (size_t)n * sizeof(double));
         for (uint32_t i = 0; i < 2*n; i++) p[i] = rand() / (double)RAND_MAX;
         double sh, su;
