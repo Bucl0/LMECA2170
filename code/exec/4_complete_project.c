@@ -21,7 +21,8 @@ void print_usage(void) {
             "\t -f  FLOAT  The maximum frames per second\n"
             "\t --initial-mesh      STRING  A file containing a mesh\n"
             "\t --initial-boundary  STRING  A file containing the solid boundaries\n"
-    );
+            "\t --dam-break         FLAG    Dam-break demo\n"
+            "\t --terrain           INT     Floor of the dam-break tank: 0 flat, 1 bump, 2 cascade, 3 hills + basin\n"    );
 }
 
 
@@ -201,29 +202,85 @@ static void advect(quadtree_st const * qt, mesh_st * m, double * uvp, double dt,
 // Column [0,COL_W]x[0,COL_H] against the left wall, sampled on a square lattice of spacing h0.
 // The first row/column sits at 0.25*h0 from the walls (< WALL_TOL*h0): the layer touching a wall is
 // WALL from step 0 (no-slip, holds the hydrostatic column), and no node is exactly ON a wall (seg_seg gives t=0 there).
-#define TANK_W 4.0
+#define TANK_W 6.0          // was 4.0: longer tank so the water has room to reach the obstacle
 #define TANK_H 3.0
 #define COL_W  1.0
 #define COL_H  2.0
-#define DAM_H0 0.03
+#define DAM_H0 0.1
+#define MAX_PROFILE 128     // was 32: the cosine hills need many points
+#define BUMP_H 0.30
+// Cosine hill: height H, half-width w, centred on c, sampled with N segments (first and last point at y = 0).
+static void add_hill(double (*p)[2], uint32_t * n, double c, double w, double H, int N) {
+    for (int k = 0; k <= N; k++) {
+        double x = c - w + 2*w*k / N;
+        p[*n][0] = x; p[*n][1] = 0.5 * H * (1.0 + cos(M_PI * (x - c) / w)); (*n)++;
+    }
+}
 
-static void dam_break(boundary_st * b, mesh_st * m, double * h0) {
+//   0: flat floor
+//   1: one trapezoidal bump
+//   2: cascade: platform at 0.6 under the column, three 45-degree steps of 0.2 down to the floor
+//   3: tall cosine hill (c=2.4, w=0.8, H=0.55), basin, narrower hill (c=4.4, w=0.6, H=0.35)
+static uint32_t terrain_profile(int id, double (*p)[2]) {
+    uint32_t n = 0;
+    if (id == 2) {
+        double const s[][2] = { {0.0,0.6}, {1.4,0.6}, {1.6,0.4}, {2.2,0.4}, {2.4,0.2}, {3.0,0.2}, {3.2,0.0} };
+        for (uint32_t k = 0; k < sizeof s / sizeof *s; k++) { p[n][0] = s[k][0]; p[n][1] = s[k][1]; n++; }
+    } else {
+        p[n][0] = 0.0; p[n][1] = 0.0; n++;
+        if (id == 1) {
+            p[n][0] = 2.4; p[n][1] = 0.0;    n++;
+            p[n][0] = 2.8; p[n][1] = BUMP_H; n++;
+            p[n][0] = 3.2; p[n][1] = BUMP_H; n++;
+            p[n][0] = 3.6; p[n][1] = 0.0;    n++;
+        }
+        if (id == 3) {
+            add_hill(p, &n, 2.4, 0.8, 0.55, 16);
+            add_hill(p, &n, 4.4, 0.6, 0.35, 12);
+        }
+    }
+    p[n][0] = TANK_W; p[n][1] = 0.0; n++;
+    return n;
+}
+
+static double terrain_height(double (*p)[2], uint32_t n, double x) {
+    for (uint32_t i = 0; i + 1 < n; i++)
+        if (x <= p[i+1][0]) {
+            double dx = p[i+1][0] - p[i][0];
+            if (dx <= 0) return p[i][1];
+            return p[i][1] + (x - p[i][0]) / dx * (p[i+1][1] - p[i][1]);
+        }
+    return p[n-1][1];
+}
+
+static void dam_break(boundary_st * b, mesh_st * m, double * h0, int terrain) {
     free(b->nodes); free(b->edges);
-    b->nnodes = 4; b->nedges = 3;
-    b->nodes = malloc(8 * sizeof(double)); b->edges = malloc(6 * sizeof(uint32_t));
-    double const w[8] = { 0, TANK_H,  0, 0,  TANK_W, 0,  TANK_W, TANK_H };
-    uint32_t const e[6] = { 0, 1,  1, 2,  2, 3 };
-    memcpy(b->nodes, w, sizeof w); memcpy(b->edges, e, sizeof e);
+    double prof[MAX_PROFILE][2];
+    uint32_t np = terrain_profile(terrain, prof);
+
+    // Boundary: node 0 = top of left wall, nodes 1..np = floor profile, node np+1 = top of right wall
+    b->nnodes = np + 2; b->nedges = np + 1;
+    b->nodes = malloc(2 * (size_t)b->nnodes * sizeof(double));
+    b->edges = malloc(2 * (size_t)b->nedges * sizeof(uint32_t));
+    b->nodes[0] = 0.0; b->nodes[1] = TANK_H;
+    for (uint32_t k = 0; k < np; k++) {
+        b->nodes[2*(k+1)]   = prof[k][0];
+        b->nodes[2*(k+1)+1] = prof[k][1];
+    }
+    b->nodes[2*(np+1)] = TANK_W; b->nodes[2*(np+1)+1] = TANK_H;
+    for (uint32_t e = 0; e < b->nedges; e++) { b->edges[2*e] = e; b->edges[2*e+1] = e + 1; }
 
     *h0 = DAM_H0;
     uint32_t nx = (uint32_t)(COL_W / *h0), ny = (uint32_t)(COL_H / *h0);
     free(m->nodes);
     m->nodes = malloc(2 * (size_t)nx * ny * sizeof(double));
-    m->nnodes = nx * ny;
+    uint32_t cnt = 0;
     for (uint32_t j = 0; j < ny; j++) for (uint32_t i = 0; i < nx; i++) {
-        m->nodes[2*(j*nx+i)]   = (i + 0.25) * *h0;
-        m->nodes[2*(j*nx+i)+1] = (j + 0.25) * *h0;
+        double x = (i + 0.25) * *h0, y = (j + 0.25) * *h0;
+        if (y <= terrain_height(prof, np, x) + 0.25 * *h0) continue;   // inside / too close to the terrain
+        m->nodes[2*cnt] = x; m->nodes[2*cnt+1] = y; cnt++;
     }
+    m->nnodes = cnt;
 }
 
 // REPORT (Task 10, snapshots): Gmsh .pos, view 1 = triangles coloured by |u|, view 2 = mesh boundary
@@ -284,6 +341,7 @@ int main(int argc, char ** argv) {
     double fps = 60.0; // Frame per second
     double dt_out = 0.05;   // time between snapshots
     int dam = 0;
+    int terrain = 0;
 
     char const* bnd_file = NULL;
     char const* mesh_file = NULL;
@@ -311,6 +369,10 @@ int main(int argc, char ** argv) {
             if (strcmp("-o", argv[cur_arg]) == 0) { 
                 dt_out = strtod(argv[cur_arg+1], NULL); 
                 cur_arg += 2; continue; 
+            }
+            if (strcmp("--terrain", argv[cur_arg]) == 0) {
+                terrain = atoi(argv[cur_arg+1]);
+                cur_arg += 2; continue;
             }
             if (strcmp("--initial-mesh", argv[cur_arg]) == 0) {
                 mesh_file = argv[cur_arg+1];
@@ -387,7 +449,7 @@ int main(int argc, char ** argv) {
 
     // Target spacing of the initial particles (matches the default disk; set it yourself if you load a mesh)
     double h0 = 0.2 * sqrt(M_PI / 1000.0);                 // was `double const h0 = ...`
-    if (dam) dam_break(&solid_boundaries, &mesh, &h0);     // overrides the default disk and tank
+    if (dam) dam_break(&solid_boundaries, &mesh, &h0, terrain);
 
     double const dt_max = dt;
     mesh.size_field = malloc(mesh.nnodes * sizeof(double));
