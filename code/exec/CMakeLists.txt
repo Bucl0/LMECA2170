@@ -8,6 +8,7 @@ set(EXEC_LIST
     3_1_distance_queries
     3_2_intersection_queries
     4_complete_project
+    task2_walk_cost
 )
 
 foreach(EXEC ${EXEC_LIST})

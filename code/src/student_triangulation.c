@@ -9,6 +9,7 @@
 
 
 #define HILBERT_ORDER 16u   // fixed depth: 2^16 x 2^16 grid -> 32-bit key
+int g_unsorted_insertion = 0;   // REPORT (Task 2): 1 = identity insertion order (benchmark only)
 
 // Documentation can be found in student_triangulation.h
 
@@ -98,11 +99,12 @@ static int cmp_u64(const void * a, const void * b) {
 
 // Returns a malloc'd permutation: order[k] = index of the k-th point to insert.
 uint32_t * hilbert_order(double const * nodes, uint32_t n) {
-    #ifdef UNSORTED_INSERTION   // REPORT (Task 2): build with -DUNSORTED_INSERTION to measure the unsorted walk cost
+    if (g_unsorted_insertion) {
         uint32_t * id = malloc((size_t)n * sizeof(uint32_t));
         for (uint32_t i = 0; i < n; i++) id[i] = i;
-            return id;
-    #endif
+        return id;
+    }
+
     // ... rest unchanged
     double xmin = nodes[0], xmax = nodes[0], ymin = nodes[1], ymax = nodes[1];
     for (uint32_t i = 1; i < n; i++) {
@@ -139,6 +141,8 @@ extern void   exactinit(void);
 
 static uint64_t walk_steps = 0;   // REPORT (Task 2): triangles crossed by all walks; compare Hilbert vs identity order
 static uint32_t rng_state = 2463534242u;
+uint64_t mesh_walk_steps(void) { return walk_steps; }
+void     mesh_walk_reset(void) { walk_steps = 0; }
 static inline uint32_t rng(void) { uint32_t x = rng_state; x ^= x<<13; x ^= x>>17; x ^= x<<5; return rng_state = x; }
 
 // Stochastic visibility walk (remembering: never re-tests the edge we came through)
