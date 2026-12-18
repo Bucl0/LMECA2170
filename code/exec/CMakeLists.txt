@@ -11,6 +11,7 @@ set(EXEC_LIST
     task2_walk_cost
     alpha_shape
     search_benchmark
+    bench_triangulation
     task_7
 )
 
