@@ -530,6 +530,7 @@ int main(int argc, char ** argv) {
         if (step < 5) fprintf(stderr, "[dbg %d] alpha:       nodes=%u elems=%u\n", step, mesh.nnodes, mesh.nelems);   // <-- NEW
         update_size_field(&mesh, h0, step == 0);
         mesh_adapt(&mesh, &uvp, 3);
+        if (step == 0) write_pos("snaps/snap_init.pos", &mesh, uvp);   // <-- NEW: true initial state, before the first solve
         if (step < 5) fprintf(stderr, "[dbg %d] adapt:       nodes=%u elems=%u\n", step, mesh.nnodes, mesh.nelems);   // <-- NEW
         
         double A1 = mesh_area(&mesh);
