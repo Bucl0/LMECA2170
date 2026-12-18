@@ -1,23 +1,82 @@
-import sys, os, pandas as pd, matplotlib.pyplot as plt
-out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "results")
-d = pd.read_csv(os.path.join(out, "walk.csv"))
-plt.figure(figsize=(10,5))
-plt.loglog(d.n, d.steps_unsorted, "o-", label="unsorted")
-plt.loglog(d.n, d.steps_hilbert, "s-", label="Hilbert")
-plt.xlabel("n points"); plt.ylabel("walk steps / point"); plt.legend(); plt.grid(True, which="both")
-plt.savefig(os.path.join(out, "task2_walk.pdf"), bbox_inches="tight")
+import sys
+import os
+import pandas as pd
+import matplotlib.pyplot as plt
 
+# Output directory
+out = "results"
 
-"""plt.figure(figsize=(8, 5))
+# Load data
+d1 = pd.read_csv(os.path.join(out, "walk.csv"))
+d2 = pd.read_csv(os.path.join(out, "task8.csv"))
 
-plt.loglog(d.n, d.time_unsorted, "o-", label="Unsorted") 
-plt.loglog(d.n, d.time_hilbert, "s-", label="Hilbert")
-plt.xlabel("Number of points (n)") 
-plt.ylabel("Execution time (seconds)") 
-plt.title("Execution time: Hilbert vs Unsorted") 
-plt.legend() 
-plt.grid(True, which="both")
+# Create figure (1 row, 2 columns)
+fig, axes = plt.subplots(1, 2, figsize=(14, 5))
 
-plt.savefig("task2_time.pdf", bbox_inches="tight") 
-plt.close()
-print("Both plots successfully generated!")"""
+# ============================================================
+# (a) Walk steps per point
+# ============================================================
+ax = axes[0]
+
+ax.loglog(d1.n, d1.steps_unsorted, "o-", label="Unsorted")
+ax.loglog(d1.n, d1.steps_hilbert, "s-", label="Hilbert")
+
+ax.set_xlabel("Number of points $n$")
+ax.set_ylabel("Walk steps / point")
+ax.set_title("(a) Walk complexity")
+ax.legend()
+ax.grid(True, which="both", alpha=0.3)
+
+# ============================================================
+# (b) Scaling of nearest/intersection queries
+# ============================================================
+ax = axes[1]
+
+n = d2.nedges
+
+for c, s in [
+    ("t_brute_us", "k--"),
+    ("t_quadtree_us", "C0o-"),
+    ("t_hilbert_us", "C1s-")
+]:
+    ax.loglog(n, d2[c], s, label="Nearest: " + c[2:-3])
+
+for c, s in [
+    ("ix_brute_us", "k:"),
+    ("ix_quadtree_us", "C0^-"),
+    ("ix_hilbert_us", "C1v-")
+]:
+    ax.loglog(n, d2[c], s, label="Intersect: " + c[3:-3])
+
+# O(N) reference line
+ax.loglog(
+    n,
+    d2.t_brute_us.iloc[0] * n / n.iloc[0],
+    color="gray",
+    lw=0.8,
+    label="O(N)"
+)
+
+ax.set_xlabel("Number of wall edges $N$")
+ax.set_ylabel("Time per query [$\\mu$s]")
+ax.set_title("(b) Query scaling")
+ax.legend(fontsize=7)
+ax.grid(True, which="both", alpha=0.3)
+
+# ============================================================
+# Save figure
+# ============================================================
+plt.tight_layout()
+
+plt.savefig(
+    os.path.join(out, "combined_results48.pdf"),
+    bbox_inches="tight"
+)
+
+plt.savefig(
+    os.path.join(out, "combined_results48.png"),
+    dpi=300,
+    bbox_inches="tight"
+)
+
+plt.show()

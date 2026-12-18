@@ -10,6 +10,7 @@ set(EXEC_LIST
     4_complete_project
     task2_walk_cost
     alpha_shape
+    search_benchmark
 )
 
 foreach(EXEC ${EXEC_LIST})
